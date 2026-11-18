@@ -20,7 +20,6 @@ MANIFEST_LOCAL=(
 	"sketchybar|$HOME/.config/sketchybar"
 	"nvim|$HOME/.config/nvim"
 	"karabiner/karabiner.json|$HOME/.config/karabiner/karabiner.json"
-	"rex/ali-reverse-tunnel.plist|$HOME/Library/LaunchAgents/ali-reverse-tunnel.plist"
 )
 
 MANIFEST_REMOTE=(

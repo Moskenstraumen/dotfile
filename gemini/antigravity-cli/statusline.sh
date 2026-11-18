@@ -1,21 +1,9 @@
 #!/usr/bin/env bash
-# pi-starline Powerline Pill status line for Antigravity CLI (agy).
-# Matches ~/.config/pi/agent/starline.json:
-#   pill segments: model, thinking, cwd (depth 2), git, sessionName, context, quota, tasks
-#   no middle-dot separator, no price/cost segment.
+# Plain pipe-separated status line for Antigravity CLI (agy).
+# Segments: model | effort | cwd (depth 2) | git | sessionName | context | gemini usage | tasks
 set -euo pipefail
 
-RESET=$'\033[0m'
-BOLD=$'\033[1m'
-DEFAULT_BG=$'\033[49m'
-TEXT_DARK=$'\033[30m'
-TEXT_LIGHT=$'\033[97m'
-
-CAP_LEFT=""
-CAP_RIGHT=""
-SEP_SOLID=""
-SEP_THIN=""
-
+SEP=" | "
 PAYLOAD="$(cat)"
 
 {
@@ -30,7 +18,6 @@ PAYLOAD="$(cat)"
   IFS= read -r USED_PCT
   IFS= read -r CTX_WIN
   IFS= read -r QUOTA_STR
-  IFS= read -r QUOTA_MIN_PCT
   IFS= read -r BG_TASKS
   IFS= read -r SUB_RUN
   IFS= read -r COLS
@@ -50,14 +37,26 @@ PAYLOAD="$(cat)"
       elif $s >= 3600 then "\(($s / 3600 | floor))h"
       else "\((($s + 59) / 60 | floor))m"
       end;
-    def bucket_tag($k; $n):
+    def is_gemini_bucket($k):
       ($k | ascii_downcase) as $lk |
-      if ($lk | test("5h|five|hour|short|burst")) then "5h"
-      elif ($lk | test("week|7d")) then "wk"
-      elif ($lk | test("day|daily|24h")) then "1d"
-      elif ($lk | test("credit|g1")) then "cr"
-      elif $n == 1 then "quota"
-      else ($lk | gsub("[^a-z0-9]+"; "-") | split("-") | map(select(length > 0))[0] // "q")[0:6]
+      ($lk | test("(^|[-_])gemini($|[-_])")) and (($lk | test("non[-_]?gemini")) | not);
+    def bucket_tag($k):
+      ($k | ascii_downcase | sub("^gemini[-_]?"; "")) as $rest |
+      if $rest == "" then "quota"
+      elif ($rest | test("^(5h|five[-_]?hour|short|burst)$")) then "5h"
+      elif ($rest | test("^(weekly|week|7d)$")) then "wk"
+      elif ($rest | test("^(daily|day|24h)$")) then "1d"
+      else
+        ($rest
+          | gsub("weekly|week|7d"; "wk")
+          | gsub("five[-_]?hour"; "5h")
+          | gsub("daily|day|24h"; "1d"))
+      end;
+    def bucket_order($tag):
+      if $tag == "5h" then 0
+      elif $tag == "1d" then 1
+      elif $tag == "wk" then 2
+      else 3
       end;
     (.agent_state // "idle"),
     (.model.display_name // .model.id // ""),
@@ -71,66 +70,69 @@ PAYLOAD="$(cat)"
     fmt_count(.context_window.context_window_size // 0),
     (
       if (.quota | type) == "object" then
-        ([.quota | to_entries[] | select((.value | type) == "object" and (.value.disabled // false | not))]) as $qs |
-        ($qs | length) as $qn |
         [
-          $qs[] |
-          bucket_tag(.key; $qn) as $tag |
-          if (.value.remaining_fraction | type) == "number" then
-            ((.value.remaining_fraction * 100) | round) as $pct |
-            fmt_reset(.value.reset_in_seconds) as $rst |
-            if $pct <= 25 and $rst != "" then "\($tag) \($pct)%(\($rst))"
-            else "\($tag) \($pct)%" end
-          elif (.value.remaining_amount | type) == "number" then
-            "\($tag) \(.value.remaining_amount | floor)"
-          else empty end
-        ] | join(" ")
+          .quota
+          | to_entries[]
+          | select(
+              is_gemini_bucket(.key)
+              and (.value | type) == "object"
+              and (.value.disabled // false | not)
+            )
+          | bucket_tag(.key) as $tag
+          | {
+              tag: $tag,
+              ord: bucket_order($tag),
+              text: (
+                if (.value.remaining_fraction | type) == "number" then
+                  ((.value.remaining_fraction * 100) | round) as $pct |
+                  fmt_reset(.value.reset_in_seconds) as $rst |
+                  if $pct <= 25 and $rst != "" then "\($tag) \($pct)%(\($rst))"
+                  else "\($tag) \($pct)%" end
+                elif (.value.remaining_amount | type) == "number" then
+                  "\($tag) \(.value.remaining_amount | floor)"
+                else "" end
+              )
+            }
+          | select(.text != "")
+        ]
+        | sort_by(.ord, .tag)
+        | map(.text)
+        | join(" ")
       else "" end
-    ),
-    (
-      if (.quota | type) == "object" then
-        ([.quota | to_entries[] | select((.value | type) == "object" and (.value.disabled // false | not) and (.value.remaining_fraction | type) == "number") | ((.value.remaining_fraction * 100) | round)] | if length > 0 then min else 100 end)
-      else 100 end
     ),
     (.task_count // 0),
     (if (.subagents | type) == "array" then ([.subagents[] | select(.status == "running")] | length) else 0 end),
     (.terminal_width // 120)
-  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n\n0\n\n\n100\n0\n0\n120\n'
+  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n\n0\n\n\n0\n0\n120\n'
 )
 
-PILL_TEXTS=()
-PILL_COLORS=()
+SEGMENTS=()
 
-add_pill() {
-  local text="$1" color="$2"
+add_segment() {
+  local text="$1"
   [ -n "$text" ] || return 0
-  PILL_TEXTS+=("$text")
-  PILL_COLORS+=("$color")
+  SEGMENTS+=("$text")
 }
 
-# 1. model (starline default: blue)
+# 1. model
 if [ -n "$MODEL_NAME" ]; then
   CLEAN_MODEL="$MODEL_NAME"
   if [ -n "$EFFORT" ]; then
     CLEAN_MODEL="$(printf '%s' "$CLEAN_MODEL" | sed -E 's/[[:space:]]*\((Low|Medium|High|Max|XHigh)\)$//I')"
   fi
   if [ "$STATE" != "idle" ]; then
-    add_pill "⠿ ${CLEAN_MODEL}" "blue"
+    add_segment "⠿ ${CLEAN_MODEL}"
   else
-    add_pill "$CLEAN_MODEL" "blue"
+    add_segment "$CLEAN_MODEL"
   fi
 fi
 
 # 2. thinking / effort
 if [ -n "$EFFORT" ] && [ "${EFFORT}" != "off" ]; then
-  case "$EFFORT" in
-    high|max|xhigh) add_pill "$EFFORT" "purple" ;;
-    medium)         add_pill "$EFFORT" "blue" ;;
-    *)              add_pill "$EFFORT" "neutral" ;;
-  esac
+  add_segment "$EFFORT"
 fi
 
-# 3. cwd (starline: bold cyan, pathDisplay mode=full, depth=2)
+# 3. cwd (depth 2)
 if [ -n "$CWD" ]; then
   NORM_CWD="${CWD%/}"
   [ -z "$NORM_CWD" ] && NORM_CWD="/"
@@ -157,10 +159,10 @@ if [ -n "$CWD" ]; then
       DISP_CWD="…/${PARTS[N-2]}/${PARTS[N-1]}"
     fi
   fi
-  add_pill "$DISP_CWD" "cyan"
+  add_segment "$DISP_CWD"
 fi
 
-# 4. git (starline: bold purple, icons.git="", dirty="!")
+# 4. git
 if [ -z "$VCS_BRANCH" ] && [ -n "$CWD" ] && { [ "$VCS_TYPE" = "git" ] || [ -e "$CWD/.git" ]; }; then
   VCS_BRANCH="$(git -C "$CWD" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null || git -C "$CWD" --no-optional-locks rev-parse --short HEAD 2>/dev/null || true)"
   if [ -n "$VCS_BRANCH" ] && [ -z "$VCS_DIRTY" ]; then
@@ -175,108 +177,61 @@ fi
 if [ -n "$VCS_BRANCH" ]; then
   GIT_TEXT="$VCS_BRANCH"
   [ "$VCS_DIRTY" = "true" ] && GIT_TEXT="${GIT_TEXT} !"
-  add_pill "$GIT_TEXT" "purple"
+  add_segment "$GIT_TEXT"
 fi
 
-# 5. sessionName (starline: bold green)
+# 5. sessionName
 if [ -n "$TITLE" ]; then
   if [ "${#TITLE}" -gt 24 ]; then
     TITLE="${TITLE:0:23}…"
   fi
-  add_pill "$TITLE" "green"
+  add_segment "$TITLE"
 fi
 
-# 6. context (starline: 14%/1M, thresholds warning=70 error=90)
+# 6. context
 PCT_INT="$(LC_NUMERIC=C awk -v p="${USED_PCT:-0}" 'BEGIN { printf "%d", (p < 0 ? 0 : p + 0.5) }')"
 if [ -n "$CTX_WIN" ]; then
-  CTX_TEXT="${PCT_INT}%/${CTX_WIN}"
+  add_segment "${PCT_INT}%/${CTX_WIN}"
 else
-  CTX_TEXT="${PCT_INT}%"
-fi
-if [ "$PCT_INT" -ge 90 ]; then
-  add_pill "$CTX_TEXT" "red"
-elif [ "$PCT_INT" -ge 70 ]; then
-  add_pill "$CTX_TEXT" "yellow"
-else
-  add_pill "$CTX_TEXT" "gray"
+  add_segment "${PCT_INT}%"
 fi
 
-# 7. quota usage (no cost/price)
-if [ -n "$QUOTA_STR" ]; then
-  if [ "${QUOTA_MIN_PCT:-100}" -le 10 ]; then
-    add_pill "$QUOTA_STR" "red"
-  elif [ "${QUOTA_MIN_PCT:-100}" -le 25 ]; then
-    add_pill "$QUOTA_STR" "yellow"
-  else
-    add_pill "$QUOTA_STR" "neutral"
-  fi
-fi
+# 7. gemini quota usage
+add_segment "$QUOTA_STR"
 
 # 8. running subagents / background tasks
 if [ "${SUB_RUN:-0}" -gt 0 ]; then
   if [ "$SUB_RUN" -eq 1 ]; then
-    add_pill "1 agent" "green"
+    add_segment "1 agent"
   else
-    add_pill "${SUB_RUN} agents" "green"
+    add_segment "${SUB_RUN} agents"
   fi
 fi
 if [ "${BG_TASKS:-0}" -gt 0 ]; then
   if [ "$BG_TASKS" -eq 1 ]; then
-    add_pill "1 task" "yellow"
+    add_segment "1 task"
   else
-    add_pill "${BG_TASKS} tasks" "yellow"
+    add_segment "${BG_TASKS} tasks"
   fi
 fi
 
-COUNT="${#PILL_TEXTS[@]}"
+COUNT="${#SEGMENTS[@]}"
 [ "$COUNT" -gt 0 ] || exit 0
 
-bg_sgr() {
-  case "$1" in
-    blue)    printf '\033[44m' ;;
-    cyan)    printf '\033[46m' ;;
-    purple)  printf '\033[45m' ;;
-    green)   printf '\033[42m' ;;
-    yellow)  printf '\033[43m' ;;
-    red)     printf '\033[41m' ;;
-    gray)    printf '\033[100m' ;;
-    *)       printf '\033[48;2;69;71;90m' ;;
-  esac
-}
-
-fg_of_bg() {
-  case "$1" in
-    blue)    printf '\033[34m' ;;
-    cyan)    printf '\033[36m' ;;
-    purple)  printf '\033[35m' ;;
-    green)   printf '\033[32m' ;;
-    yellow)  printf '\033[33m' ;;
-    red)     printf '\033[31m' ;;
-    gray)    printf '\033[90m' ;;
-    *)       printf '\033[38;2;69;71;90m' ;;
-  esac
-}
-
-contrast_fg() {
-  case "$1" in
-    gray) printf '%s' "$TEXT_DARK" ;;
-    *)    printf '%s' "$TEXT_LIGHT" ;;
-  esac
-}
-
-# Drop overflowing pills from the right and append +N counter like pi-starline.
+# Drop overflowing segments from the right and append +N counter on narrow terminals.
+SEP_W="${#SEP}"
 KEPT="$COUNT"
 SHOW_COUNTER=0
 while [ "$KEPT" -gt 1 ]; do
-  TOTAL_W=2
+  TOTAL_W=0
   for ((i = 0; i < KEPT; i++)); do
-    [ "$i" -gt 0 ] && TOTAL_W=$(( TOTAL_W + 1 ))
-    TOTAL_W=$(( TOTAL_W + ${#PILL_TEXTS[i]} + 2 ))
+    [ "$i" -gt 0 ] && TOTAL_W=$(( TOTAL_W + SEP_W ))
+    TOTAL_W=$(( TOTAL_W + ${#SEGMENTS[i]} ))
   done
   if [ "$SHOW_COUNTER" -eq 1 ]; then
     DROPPED=$(( COUNT - KEPT ))
     COUNTER_TXT="+${DROPPED}"
-    TOTAL_W=$(( TOTAL_W + 1 + ${#COUNTER_TXT} + 2 ))
+    TOTAL_W=$(( TOTAL_W + SEP_W + ${#COUNTER_TXT} ))
   fi
   if [ "$TOTAL_W" -le "${COLS:-120}" ]; then
     break
@@ -285,31 +240,15 @@ while [ "$KEPT" -gt 1 ]; do
   SHOW_COUNTER=1
 done
 
-RENDER_TEXTS=("${PILL_TEXTS[@]:0:KEPT}")
-RENDER_COLORS=("${PILL_COLORS[@]:0:KEPT}")
+RENDER_SEGMENTS=("${SEGMENTS[@]:0:KEPT}")
 if [ "$SHOW_COUNTER" -eq 1 ]; then
   DROPPED=$(( COUNT - KEPT ))
-  RENDER_TEXTS+=("+${DROPPED}")
-  RENDER_COLORS+=("neutral")
+  RENDER_SEGMENTS+=("+${DROPPED}")
 fi
 
-N_RENDER="${#RENDER_TEXTS[@]}"
-OUT="${DEFAULT_BG}$(fg_of_bg "${RENDER_COLORS[0]}")${CAP_LEFT}${RESET}"
-
-for ((i = 0; i < N_RENDER; i++)); do
-  c="${RENDER_COLORS[i]}"
-  t="${RENDER_TEXTS[i]}"
-  OUT+="$(bg_sgr "$c")$(contrast_fg "$c")${BOLD} ${t} ${RESET}"
-  if [ $(( i + 1 )) -lt "$N_RENDER" ]; then
-    nc="${RENDER_COLORS[i+1]}"
-    if [ "$c" = "$nc" ]; then
-      OUT+="$(bg_sgr "$c")$(contrast_fg "$c")${SEP_THIN}${RESET}"
-    else
-      OUT+="$(bg_sgr "$nc")$(fg_of_bg "$c")${SEP_SOLID}${RESET}"
-    fi
-  else
-    OUT+="${DEFAULT_BG}$(fg_of_bg "$c")${CAP_RIGHT}${RESET}"
-  fi
+OUT="${RENDER_SEGMENTS[0]}"
+for ((i = 1; i < ${#RENDER_SEGMENTS[@]}; i++)); do
+  OUT+="${SEP}${RENDER_SEGMENTS[i]}"
 done
 
 printf '%s\n' "$OUT"

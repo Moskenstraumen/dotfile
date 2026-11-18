@@ -22,7 +22,6 @@ PAYLOAD="$(cat)"
   IFS= read -r STATE
   IFS= read -r MODEL_NAME
   IFS= read -r EFFORT
-  IFS= read -r CYCLE_MODE
   IFS= read -r CWD
   IFS= read -r VCS_TYPE
   IFS= read -r VCS_BRANCH
@@ -63,7 +62,6 @@ PAYLOAD="$(cat)"
     (.agent_state // "idle"),
     (.model.display_name // .model.id // ""),
     (.model.effort // ""),
-    (.cycle_mode // ""),
     (.workspace.current_dir // .cwd // ""),
     (.vcs.type // ""),
     (.vcs.branch // ""),
@@ -97,7 +95,7 @@ PAYLOAD="$(cat)"
     (.task_count // 0),
     (if (.subagents | type) == "array" then ([.subagents[] | select(.status == "running")] | length) else 0 end),
     (.terminal_width // 120)
-  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n\n\n0\n\n\n100\n0\n0\n120\n'
+  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n\n0\n\n\n100\n0\n0\n120\n'
 )
 
 PILL_TEXTS=()
@@ -123,21 +121,12 @@ if [ -n "$MODEL_NAME" ]; then
   fi
 fi
 
-# 2. thinking / effort (+ non-default cycle mode)
+# 2. thinking / effort
 if [ -n "$EFFORT" ] && [ "${EFFORT}" != "off" ]; then
   case "$EFFORT" in
     high|max|xhigh) add_pill "$EFFORT" "purple" ;;
     medium)         add_pill "$EFFORT" "blue" ;;
     *)              add_pill "$EFFORT" "neutral" ;;
-  esac
-fi
-
-if [ -n "$CYCLE_MODE" ]; then
-  case "$CYCLE_MODE" in
-    plan)         add_pill "plan" "yellow" ;;
-    auto)         add_pill "auto" "cyan" ;;
-    accept-edits) add_pill "accept" "green" ;;
-    *)            add_pill "$CYCLE_MODE" "neutral" ;;
   esac
 fi
 

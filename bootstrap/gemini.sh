@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Link Gemini / Antigravity CLI declarative configuration into ~/.gemini;
+# credentials, conversations, logs, and machine-local project state stay local.
+set -euo pipefail
+
+DOTFILES_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+export DOTFILES_ROOT
+
+# shellcheck source=bootstrap/common.sh
+. "$DOTFILES_ROOT/bootstrap/common.sh"
+# shellcheck source=bootstrap/manifest.sh
+. "$DOTFILES_ROOT/bootstrap/manifest.sh"
+
+usage() {
+	printf '%s\n' \
+		'Usage: bash bootstrap/gemini.sh' \
+		'Links Gemini / Antigravity CLI configuration into ~/.gemini.'
+}
+
+if [ "$#" -gt 0 ]; then
+	case "$1" in
+		-h|--help|help) usage; exit 0 ;;
+		*) usage >&2; die "unexpected argument: $1" ;;
+	esac
+fi
+
+GEMINI_ROOT="$HOME/.gemini"
+AGY_CLI_ROOT="$GEMINI_ROOT/antigravity-cli"
+GEMINI_CONFIG_ROOT="$GEMINI_ROOT/config"
+
+preflight_manifest() {
+	local entry source
+	for entry in "$@"; do
+		source="$DOTFILES_ROOT/${entry%%|*}"
+		if [ ! -f "$source" ] || [ -L "$source" ]; then
+			die "$source: not a regular file in the checkout; nothing was linked"
+		fi
+	done
+}
+
+preflight_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
+
+ensure_real_directory() {
+	local dir="$1" backup
+	if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+		backup="${dir}.backup.$(date +%Y%m%d%H%M%S)"
+		mv "$dir" "$backup"
+		log "backed up $dir -> $backup"
+	fi
+	mkdir -p "$dir"
+}
+
+ensure_real_directory "$GEMINI_ROOT"
+ensure_real_directory "$AGY_CLI_ROOT"
+ensure_real_directory "$GEMINI_CONFIG_ROOT"
+
+log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
+apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
+
+if ! have agy; then
+	warn 'agy CLI is unavailable; run setup.sh on macOS to install antigravity-cli'
+elif [ ! -f "$AGY_CLI_ROOT/jetski_state.pbtxt" ]; then
+	log "no Antigravity CLI login state yet; run agy to authenticate"
+fi

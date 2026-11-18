@@ -33,6 +33,8 @@ brew "asmvik/formulae/skhd", trusted: true
 brew "asmvik/formulae/yabai", trusted: true
 # Custom macOS statusbar with shell plugin, interaction and graph support
 brew "felixkratz/formulae/sketchybar", trusted: true
+# Terminal interface for Antigravity agents
+cask "antigravity-cli"
 # Display management tool
 cask "betterdisplay"
 # Utility improving 3rd party mouse performance and functionalities

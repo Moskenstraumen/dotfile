@@ -20,9 +20,6 @@ MANIFEST_LOCAL=(
 	"sketchybar|$HOME/.config/sketchybar"
 	"nvim|$HOME/.config/nvim"
 	"karabiner/karabiner.json|$HOME/.config/karabiner/karabiner.json"
-	"pi/agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
-	"agy/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
-	"agy/title.sh|$HOME/.gemini/antigravity-cli/title.sh"
 	"rex/ali-reverse-tunnel.plist|$HOME/Library/LaunchAgents/ali-reverse-tunnel.plist"
 )
 
@@ -53,4 +50,14 @@ MANIFEST_PI_LOCAL=(
 	"pi/agent/skills/rex-pane/SKILL.md|$HOME/.pi/agent/skills/rex-pane/SKILL.md"
 	"pi/agent/skills/rex-pane/scripts/rex-pane|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane"
 	"pi/agent/skills/rex-pane/scripts/rex-pane.lua|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane.lua"
+)
+
+# Declarative Gemini / Antigravity CLI leaves; credentials, conversations and runtime state stay local.
+MANIFEST_GEMINI=(
+	"pi/agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
+	"gemini/config/mcp_config.json|$HOME/.gemini/config/mcp_config.json"
+	"gemini/config/skills.json|$HOME/.gemini/config/skills.json"
+	"gemini/antigravity-cli/settings.json|$HOME/.gemini/antigravity-cli/settings.json"
+	"gemini/antigravity-cli/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
+	"gemini/antigravity-cli/title.sh|$HOME/.gemini/antigravity-cli/title.sh"
 )

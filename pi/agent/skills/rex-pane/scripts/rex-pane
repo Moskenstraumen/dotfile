@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run or resume an interactive Pi task inside a local or remote Rex pane."""
+"""Run an interactive Pi task in a Rex tab, or execute fast zero-LLM reads/checks in a detached Rex block."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import uuid
 from pathlib import Path
 
@@ -20,6 +22,131 @@ LUA_SCRIPT = SCRIPT_DIR / "rex-pane.lua"
 SSH_BASE = {
     "stepmind": ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "stepmind"],
 }
+
+DET_BEGIN = "<<<REX_DET_BEGIN>>>"
+DET_END = "<<<REX_DET_END>>>"
+
+DETACHED_PY_DRIVER = r"""
+import base64, json, os, subprocess, sys
+
+BEGIN = "<<<REX_DET_BEGIN>>>"
+END = "<<<REX_DET_END>>>"
+
+
+def emit(payload):
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(raw).decode("ascii")
+    lines = [b64[i:i + 76] for i in range(0, len(b64), 76)]
+    sys.stdout.write("\n" + BEGIN + "\n" + "\n".join(lines) + "\n" + END + "\n")
+    sys.stdout.flush()
+
+
+req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+action = req["action"]
+max_bytes = int(req.get("max_bytes") or 262144)
+
+if action == "exec":
+    cmd = req["cmd"]
+    timeout_sec = max(1, int(req.get("timeout_sec") or 60))
+    try:
+        proc = subprocess.run(
+            ["zsh", "-lc", cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+        out_b = proc.stdout or b""
+        err_b = proc.stderr or b""
+        out_trunc = len(out_b) > max_bytes
+        err_trunc = len(err_b) > max_bytes
+        emit({
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout_b64": base64.b64encode(out_b[:max_bytes]).decode("ascii"),
+            "stderr_b64": base64.b64encode(err_b[:max_bytes]).decode("ascii"),
+            "stdout_total": len(out_b),
+            "stderr_total": len(err_b),
+            "truncated": out_trunc or err_trunc,
+        })
+    except subprocess.TimeoutExpired as exc:
+        out_b = (exc.stdout or b"")[:max_bytes]
+        err_b = (exc.stderr or b"")[:max_bytes]
+        emit({
+            "ok": False,
+            "exit_code": 124,
+            "error": f"command timed out after {timeout_sec}s",
+            "stdout_b64": base64.b64encode(out_b).decode("ascii"),
+            "stderr_b64": base64.b64encode(err_b).decode("ascii"),
+            "stdout_total": len(out_b),
+            "stderr_total": len(err_b),
+            "truncated": False,
+        })
+elif action == "read":
+    specs = req["specs"]
+    max_lines = max(1, int(req.get("max_lines") or 200))
+    raw_mode = bool(req.get("raw"))
+    items = []
+    all_ok = True
+    for sp in specs:
+        rel_or_abs = os.path.expanduser(sp["path"])
+        p = os.path.abspath(rel_or_abs)
+        if not os.path.exists(p):
+            all_ok = False
+            items.append({"path": sp["path"], "resolved": p, "ok": False, "error": "file not found"})
+            continue
+        if os.path.isdir(p):
+            all_ok = False
+            items.append({"path": sp["path"], "resolved": p, "ok": False, "error": "path is a directory"})
+            continue
+        with open(p, "rb") as fh:
+            sample = fh.read(4096)
+            if b"\x00" in sample:
+                all_ok = False
+                items.append({
+                    "path": sp["path"],
+                    "resolved": p,
+                    "ok": False,
+                    "error": f"binary file ({os.path.getsize(p)} bytes)",
+                })
+                continue
+            fh.seek(0)
+            data = fh.read()
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        total = len(lines)
+        s_line = sp.get("start")
+        e_line = sp.get("end")
+        explicit_range = s_line is not None or e_line is not None
+        start = max(1, int(s_line) if s_line is not None else 1)
+        if e_line is not None:
+            end = min(total, max(start, int(e_line)))
+            line_trunc = False
+        elif raw_mode and not explicit_range:
+            end = total
+            line_trunc = False
+        else:
+            end = min(total, start + max_lines - 1)
+            line_trunc = end < total
+
+        selected = lines[start - 1:end] if total > 0 and start <= total else []
+        chunk = "".join(selected)
+        chunk_b = chunk.encode("utf-8")
+        byte_trunc = len(chunk_b) > max_bytes
+        if byte_trunc:
+            chunk_b = chunk_b[:max_bytes]
+        items.append({
+            "path": sp["path"],
+            "resolved": p,
+            "ok": True,
+            "total_lines": total,
+            "start": start if total > 0 else 0,
+            "end": (start + len(selected) - 1) if selected else 0,
+            "line_truncated": line_trunc,
+            "byte_truncated": byte_trunc,
+            "content_b64": base64.b64encode(chunk_b).decode("ascii"),
+        })
+    emit({"ok": all_ok, "exit_code": 0 if all_ok else 1, "items": items})
+"""
 
 EXTRACT_SNIPPET = r"""
 import glob, json, os, re, sys
@@ -243,20 +370,182 @@ def default_cwd(host: str) -> str:
     return os.getcwd()
 
 
+RANGE_RE = re.compile(r"^(\d+)(?:[-:](\d+))?$")
+
+
+def parse_read_spec(spec: str) -> dict:
+    if ":" in spec:
+        left, right = spec.rsplit(":", 1)
+        m = RANGE_RE.match(right)
+        if left and m:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) is not None else None
+            return {"path": left, "start": start, "end": end}
+    return {"path": spec, "start": None, "end": None}
+
+
+def run_lua(host: str, rex_session: str, payload: dict) -> dict:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(payload, tf, ensure_ascii=False)
+        args_path = tf.name
+    try:
+        proc = subprocess.run(
+            [*rex_prefix(host), "do", "-s", rex_session, str(LUA_SCRIPT), "--args", f"@{args_path}"],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        Path(args_path).unlink(missing_ok=True)
+
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr or proc.stdout or f"rex do exited with {proc.returncode}")
+    return json.loads(proc.stdout)
+
+
+def extract_detached_envelope(raw_screen: str) -> dict:
+    start = raw_screen.rfind(DET_BEGIN)
+    end = raw_screen.rfind(DET_END)
+    if start < 0 or end < 0 or end <= start:
+        raise RuntimeError(
+            "failed to decode detached Rex block output"
+            + (f":\n{raw_screen.strip()}" if raw_screen.strip() else "")
+        )
+    b64 = re.sub(r"\s+", "", raw_screen[start + len(DET_BEGIN):end])
+    return json.loads(base64.b64decode(b64).decode("utf-8"))
+
+
+def handle_detached(args: argparse.Namespace, rex_session: str) -> int:
+    cwd = args.cwd or default_cwd(args.host)
+    timeout_sec = args.timeout if args.timeout is not None else 60
+
+    if args.exec_cmd is not None:
+        req = {
+            "action": "exec",
+            "cmd": args.exec_cmd,
+            "timeout_sec": timeout_sec,
+            "max_bytes": args.max_bytes,
+        }
+        label = args.name or "rex-exec"
+    else:
+        req = {
+            "action": "read",
+            "specs": [parse_read_spec(s) for s in args.read_specs],
+            "max_lines": args.max_lines,
+            "max_bytes": args.max_bytes,
+            "raw": args.raw,
+        }
+        label = args.name or "rex-read"
+
+    lua_payload = {
+        "mode": "detached_exec",
+        "host": args.host,
+        "cwd": cwd,
+        "label": label,
+        "timeout_sec": timeout_sec + 5,
+        "py_driver": textwrap.dedent(DETACHED_PY_DRIVER).strip(),
+        "req_b64": base64.b64encode(json.dumps(req, ensure_ascii=False).encode("utf-8")).decode("ascii"),
+    }
+
+    try:
+        outer = run_lua(args.host, rex_session, lua_payload)
+    except RuntimeError as exc:
+        sys.stderr.write(str(exc).rstrip() + "\n")
+        return 1
+
+    if not outer.get("ok"):
+        sys.stderr.write(f"[rex-pane] host={args.host} state={outer.get('state')} message={outer.get('message')}\n")
+        if outer.get("raw"):
+            sys.stderr.write(outer["raw"].rstrip() + "\n")
+        return 1
+
+    try:
+        inner = extract_detached_envelope(outer.get("raw") or "")
+    except Exception as exc:
+        sys.stderr.write(str(exc).rstrip() + "\n")
+        return 1
+
+    if args.json:
+        print(json.dumps(inner, ensure_ascii=False, indent=2))
+        return 0 if inner.get("ok") else int(inner.get("exit_code") or 1)
+
+    if args.exec_cmd is not None:
+        stdout_text = base64.b64decode(inner.get("stdout_b64") or "").decode("utf-8", errors="replace")
+        stderr_text = base64.b64decode(inner.get("stderr_b64") or "").decode("utf-8", errors="replace")
+        exit_code = int(inner.get("exit_code") or 0)
+        if not args.raw:
+            hdr = f"[rex-pane] host={args.host} mode=exec cwd={cwd} exit={exit_code}"
+            if inner.get("truncated"):
+                hdr += f" truncated=true(max_bytes={args.max_bytes})"
+            print(hdr)
+            print("---")
+        if inner.get("error"):
+            sys.stderr.write(f"[rex-pane] {inner['error']}\n")
+        if stdout_text:
+            sys.stdout.write(stdout_text)
+            if not stdout_text.endswith("\n") and not args.raw:
+                sys.stdout.write("\n")
+        if stderr_text:
+            sys.stderr.write(stderr_text)
+            if not stderr_text.endswith("\n") and not args.raw:
+                sys.stderr.write("\n")
+        return exit_code
+
+    items = inner.get("items") or []
+    for idx, item in enumerate(items):
+        if idx > 0 and not args.raw:
+            print()
+        if not item.get("ok"):
+            sys.stderr.write(f"[rex-pane] {item.get('path')}: {item.get('error')}\n")
+            continue
+        content = base64.b64decode(item.get("content_b64") or "").decode("utf-8", errors="replace")
+        if args.raw:
+            sys.stdout.write(content)
+            continue
+        print(
+            f"=== {item['path']} (lines {item['start']}-{item['end']} of {item['total_lines']}) ==="
+        )
+        start_no = int(item.get("start") or 1)
+        for offset, ln in enumerate(content.splitlines()):
+            print(f"{start_no + offset:>6}\t{ln}")
+        if item.get("line_truncated"):
+            print(
+                f"[truncated at {args.max_lines} lines; pass {item['path']}:{item['end'] + 1}-{min(item['total_lines'], item['end'] + args.max_lines)} for next slice]"
+            )
+        elif item.get("byte_truncated"):
+            print(f"[truncated at {args.max_bytes} bytes]")
+    return 0 if inner.get("ok") else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="ali", help="Target host label: ali, stepmind, or mac")
     ap.add_argument("--cwd", help="Working directory on the target host")
-    ap.add_argument("--name", help="Tab label in Rex")
-    ap.add_argument("--prompt", help="Task prompt (if omitted, read from stdin)")
+    ap.add_argument("--name", help="Tab/block label in Rex")
+    ap.add_argument("--prompt", help="Task prompt for interactive Pi (if omitted, read from stdin)")
     ap.add_argument("--session-id", help="Pi session ID (omit to create new; pass to resume)")
     ap.add_argument("--rex-session", help="Specific Rex session ID or label on target host")
     ap.add_argument("--model", default="", help="Optional Pi model override (e.g. modelproxy/gpt-6-astra)")
     ap.add_argument("--thinking", default="", help="Optional thinking level (low, medium, high, xhigh)")
     ap.add_argument("--keep-open", action="store_true", help="Keep Rex tab open after completion")
-    ap.add_argument("--timeout", type=int, default=3600, help="Timeout in seconds (default: 3600)")
+    ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (default: 3600 for Pi, 60 for --exec/--read)")
     ap.add_argument("--json", action="store_true", help="Print raw JSON result")
     ap.add_argument("--close-window", help="Close a kept-open Rex window ID on --host and exit")
+    ap.add_argument(
+        "--read",
+        dest="read_specs",
+        action="append",
+        metavar="PATH[:START-END]",
+        help="Read file slice(s) directly in a detached Rex block without launching Pi (repeatable)",
+    )
+    ap.add_argument(
+        "--exec",
+        dest="exec_cmd",
+        metavar="SHELL_CMD",
+        help="Run a fast deterministic read-only command in a detached Rex block without launching Pi",
+    )
+    ap.add_argument("--max-lines", type=int, default=200, help="Default line cap per --read file when no range is given (default: 200)")
+    ap.add_argument("--max-bytes", type=int, default=262144, help="Max output bytes for --exec/--read (default: 262144)")
+    ap.add_argument("--raw", action="store_true", help="Print raw file/stdout bytes without headers or line numbers for --read/--exec")
     ap.add_argument("--extract-session", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--baseline-lines", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--baseline-file", default="", help=argparse.SUPPRESS)
@@ -277,6 +566,9 @@ def main() -> int:
         sys.stderr.write("error: nested rex-pane execution is forbidden inside a delegated pane\n")
         return 2
 
+    if args.exec_cmd is not None and args.read_specs:
+        ap.error("--exec and --read are mutually exclusive")
+
     rex_session = resolve_rex_session(args.host, args.rex_session)
 
     if args.close_window:
@@ -286,10 +578,14 @@ def main() -> int:
         )
         return 0
 
+    if args.exec_cmd is not None or args.read_specs:
+        return handle_detached(args, rex_session)
+
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
     if not prompt or not prompt.strip():
-        ap.error("non-empty prompt required via stdin or --prompt")
+        ap.error("non-empty prompt required via stdin or --prompt (or pass --read / --exec)")
 
+    timeout_sec = args.timeout if args.timeout is not None else 3600
     pi_session_id = args.session_id or str(uuid.uuid4())
     baseline_lines = 0
     session_file = ""
@@ -301,6 +597,7 @@ def main() -> int:
 
     label = args.name or f"pi:{pi_session_id[:8]}"
     payload = {
+        "mode": "pi",
         "host": args.host,
         "cwd": args.cwd or default_cwd(args.host),
         "prompt": prompt,
@@ -312,27 +609,15 @@ def main() -> int:
         "model": args.model,
         "thinking": args.thinking,
         "keep_open": args.keep_open,
-        "timeout_sec": args.timeout,
+        "timeout_sec": timeout_sec,
     }
 
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
-        json.dump(payload, tf, ensure_ascii=False)
-        args_path = tf.name
-
     try:
-        proc = subprocess.run(
-            [*rex_prefix(args.host), "do", "-s", rex_session, str(LUA_SCRIPT), "--args", f"@{args_path}"],
-            capture_output=True,
-            text=True,
-        )
-    finally:
-        Path(args_path).unlink(missing_ok=True)
+        result = run_lua(args.host, rex_session, payload)
+    except RuntimeError as exc:
+        sys.stderr.write(str(exc).rstrip() + "\n")
+        return 1
 
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or proc.stdout or f"rex do exited with {proc.returncode}\n")
-        return proc.returncode or 1
-
-    result = json.loads(proc.stdout)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

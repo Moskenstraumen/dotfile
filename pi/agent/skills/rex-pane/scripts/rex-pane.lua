@@ -1,14 +1,131 @@
--- Launch interactive Pi in a Rex tab, wait on OSC 7501 program_status events
--- (plus process-exit fallback), verify session JSONL settlement, and optionally
--- close the finished tab.
+-- Execute either an interactive Pi task in a Rex tab (mode="pi", waiting on
+-- OSC 7501 program_status events) or a fast, zero-LLM deterministic command /
+-- file slice in a detached Rex terminal block (mode="detached_exec").
 
 if os.getenv("REX_PANE_CHILD") == "1" then
   error("nested rex-pane execution is forbidden inside a delegated pane", 0)
 end
 
 local args = rex.args or {}
+local mode = args.mode or "pi"
 local host = args.host or "mac"
 local cwd = assert(args.cwd, "cwd is required")
+local timeout_sec = tonumber(args.timeout_sec) or 3600
+
+local TERMINAL = "com.superlogical.terminal"
+
+local function read_full_terminal_text(bid, max_bytes)
+  local res, err = rex.block.call(TERMINAL, "format", {
+    block_id = bid,
+    format = "text",
+    trim = false,
+    unwrap = true,
+    max_bytes = max_bytes or 983040,
+  })
+  if not res then
+    return "", err
+  end
+  if type(res.content) == "string" and res.content ~= "" then
+    return res.content, nil
+  end
+  if res.id then
+    local chunks = {}
+    local offset = 0
+    while true do
+      local part, berr = rex.block.call(TERMINAL, "blob_read", {
+        block_id = bid,
+        id = res.id,
+        offset = offset,
+        max_bytes = 262144,
+      })
+      if not part then
+        return table.concat(chunks), berr
+      end
+      local data = part.data or ""
+      table.insert(chunks, data)
+      offset = offset + #data
+      if part.eof or #data == 0 then
+        break
+      end
+    end
+    return table.concat(chunks), nil
+  end
+  return "", nil
+end
+
+if mode == "detached_exec" then
+  local py_driver = assert(args.py_driver, "py_driver is required")
+  local req_b64 = assert(args.req_b64, "req_b64 is required")
+  local label = args.label or "rex-det"
+
+  local blk, err = rex.session.new_block{
+    flavor = "com.superlogical.terminal.shell",
+    label = label,
+    options = {
+      cwd = cwd,
+      size = { columns = 256, rows = 64 },
+      exit = { on_completion = false },
+      command = {
+        "zsh",
+        "-lc",
+        'export PATH="$HOME/.local/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:$PATH" REX_PANE_CHILD=1 GIT_PAGER=cat PAGER=cat; cd -- "$1" 2>/dev/null || cd "$HOME"; exec python3 -c "$2" "$3"',
+        "rex-pane-det",
+        cwd,
+        py_driver,
+        req_b64,
+      },
+    },
+  }
+  if err ~= nil or not blk or not blk.block_id then
+    error("new_block failed: " .. tostring(err), 0)
+  end
+
+  local bid = blk.block_id
+  local started = os.time()
+  local exit_code = nil
+
+  while true do
+    local proc = rex.block.call(TERMINAL, "process", { block_id = bid })
+    if proc and proc.last_exit ~= nil then
+      exit_code = proc.last_exit.exit_code or 0
+      break
+    end
+
+    local elapsed = os.time() - started
+    if elapsed >= timeout_sec then
+      local raw = read_full_terminal_text(bid, 262144)
+      rex.call("block.close", { block_id = bid })
+      return {
+        ok = false,
+        state = "timeout",
+        host = host,
+        message = string.format("detached command timed out after %ds", timeout_sec),
+        raw = raw,
+      }
+    end
+
+    local slice = math.min(2, math.max(0.2, timeout_sec - elapsed))
+    local ev = rex.wait("block_event", function(e, c)
+      return c.block_id == bid and e.name == "child_exited"
+    end, slice)
+    if ev and ev.exit_code ~= nil then
+      exit_code = ev.exit_code
+      break
+    end
+  end
+
+  local raw, fmt_err = read_full_terminal_text(bid, 983040)
+  rex.call("block.close", { block_id = bid })
+  return {
+    ok = true,
+    state = "done",
+    host = host,
+    exit_code = exit_code or 0,
+    raw = raw,
+    format_error = fmt_err,
+  }
+end
+
 local prompt = assert(args.prompt, "prompt is required")
 local pi_session_id = assert(args.pi_session_id, "pi_session_id is required")
 local session_file = args.session_file or ""
@@ -16,7 +133,6 @@ local label = args.label or ("pi:" .. pi_session_id:sub(1, 8))
 local extractor = assert(args.extractor, "extractor path is required")
 local baseline_lines = tonumber(args.baseline_lines) or 0
 local keep_open = args.keep_open == true
-local timeout_sec = tonumber(args.timeout_sec) or 3600
 
 local cmd = {
   "zsh",
@@ -65,7 +181,7 @@ local wid = win.window_id
 local bid = win.block_ids[1]
 
 local function capture_screen()
-  local res = rex.block.call("com.superlogical.terminal", "format", {
+  local res = rex.block.call(TERMINAL, "format", {
     block_id = bid,
     format = "text",
     trim = true,
@@ -163,7 +279,7 @@ local function check_blocked_session(retry_once)
 end
 
 local function check_child_exit()
-  local proc = rex.block.call("com.superlogical.terminal", "process", { block_id = bid })
+  local proc = rex.block.call(TERMINAL, "process", { block_id = bid })
   if proc and proc.last_exit ~= nil then
     local code = proc.last_exit.exit_code or 1
     local info = inspect_session()
@@ -281,7 +397,7 @@ while true do
   else
     -- Poll current program_status and child process health in case a fast turn
     -- settled before rex.wait subscribed or an extension dialog opened without OSC 7501.
-    local ps = rex.block.call("com.superlogical.terminal", "program_status", { block_id = bid })
+    local ps = rex.block.call(TERMINAL, "program_status", { block_id = bid })
     local root_rec = find_root_record(ps)
     if root_rec then
       local res = handle_root_record(root_rec)

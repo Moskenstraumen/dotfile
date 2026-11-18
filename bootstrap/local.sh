@@ -78,6 +78,32 @@ install_zsh_framework
 log "linking configuration"
 apply_manifest "${MANIFEST_LOCAL[@]}"
 
+if have jq; then
+	agy_settings="$HOME/.gemini/antigravity-cli/settings.json"
+	mkdir -p "$(dirname "$agy_settings")"
+	[ -s "$agy_settings" ] || printf '{}\n' > "$agy_settings"
+	tmp_agy="$(mktemp)"
+	if jq '
+		.statusLine = {
+			type: "command",
+			command: "~/.gemini/antigravity-cli/statusline.sh",
+			enabled: true
+		} |
+		.title = {
+			type: "command",
+			command: "~/.gemini/antigravity-cli/title.sh",
+			enabled: true
+		}
+	' "$agy_settings" > "$tmp_agy"; then
+		chmod 600 "$tmp_agy"
+		mv "$tmp_agy" "$agy_settings"
+		log "configured Antigravity CLI statusLine and title"
+	else
+		rm -f "$tmp_agy"
+		warn "could not update $agy_settings"
+	fi
+fi
+
 if ! have pi && have npm; then
 	log "installing Pi"
 	npm install -g @earendil-works/pi-coding-agent || warn "could not install pi"

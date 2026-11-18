@@ -24,10 +24,10 @@ Apply the clarity principles of ASD-STE100 while following natural, modern Chine
 
 # Delegation
 
-- From the `mac` main session only, handle lightweight local tasks directly and route remote work (`ali`, `stepmind`) by task responsibility or heavy local work to native target-host Rex panes via `~/.pi/agent/skills/rex-pane/SKILL.md` instead of `ssh <host>` chains.
-- Launch `rex-pane` asynchronously in the background so independent panes run in parallel; never nest `rex-pane` on a remote host or inside a delegated pane (`REX_PANE_CHILD=1`).
-- Give each pane a self-contained prompt (read-only vs edit scope, context, verification) and pass `--session-id` only to continue related context; concurrent editors in one directory need non-overlapping files and all Change boundaries rules verbatim.
-- Verify actual diffs and verification output before claiming completion, not just delegated summaries.
+- From the `mac` main session only, handle lightweight local tasks directly; route remote reasoning/edits (`ali`, `stepmind`) or heavy local work to interactive `rex-pane` sessions (`~/.pi/agent/skills/rex-pane/SKILL.md`), and use `rex-pane --read` / `--exec` for fast zero-LLM file slices and read-only checks instead of `ssh <host>` chains or screen-polling.
+- Launch interactive `rex-pane` tasks asynchronously in the background so independent panes run in parallel; never nest `rex-pane` on a remote host or inside a delegated pane (`REX_PANE_CHILD=1`).
+- Keep code reading, editing, and testing inside the target-host `--session-id` rather than asking a pane to print full source files verbatim; give self-contained prompts (read-only vs edit scope, context, verification), and give concurrent editors non-overlapping files plus all Change boundaries rules verbatim.
+- Verify actual diffs and verification output (via `rex-pane --exec` / `--read` when needed) before claiming completion, not just delegated summaries.
 
 # Git workflow
 

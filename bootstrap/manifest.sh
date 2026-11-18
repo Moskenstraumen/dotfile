@@ -21,6 +21,9 @@ MANIFEST_LOCAL=(
 	"nvim|$HOME/.config/nvim"
 	"karabiner/karabiner.json|$HOME/.config/karabiner/karabiner.json"
 	"pi/agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
+	"agy/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
+	"agy/title.sh|$HOME/.gemini/antigravity-cli/title.sh"
+	"rex/ali-reverse-tunnel.plist|$HOME/Library/LaunchAgents/ali-reverse-tunnel.plist"
 )
 
 MANIFEST_REMOTE=(

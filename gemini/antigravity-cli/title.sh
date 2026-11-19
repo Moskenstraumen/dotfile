@@ -23,12 +23,16 @@ PAYLOAD="$(cat)"
 )
 
 if [ -z "$TITLE" ] && [[ "$CONV_ID" =~ ^[0-9a-fA-F-]+$ ]] && command -v sqlite3 >/dev/null 2>&1; then
+  CANDIDATE_DBS=()
   if [[ "$TRANSCRIPT_PATH" == */brain/* ]]; then
-    SUMMARY_DB="${TRANSCRIPT_PATH%%/brain/*}/conversation_summaries.db"
-  else
-    SUMMARY_DB="${HOME}/.gemini/antigravity-cli/conversation_summaries.db"
+    CANDIDATE_DBS+=("${TRANSCRIPT_PATH%%/brain/*}/conversation_summaries.db")
   fi
-  if [ -r "$SUMMARY_DB" ]; then
+  CANDIDATE_DBS+=(
+    "${HOME}/.gemini/antigravity-cli/conversation_summaries.db"
+    "${HOME}/.gemini/antigravity/conversation_summaries.db"
+  )
+  for SUMMARY_DB in "${CANDIDATE_DBS[@]}"; do
+    [ -r "$SUMMARY_DB" ] || continue
     DB_TITLE="$(
       sqlite3 -cmd '.timeout 100' -cmd 'PRAGMA query_only=ON;' "$SUMMARY_DB" \
         "SELECT title FROM conversation_summaries WHERE conversation_id = '${CONV_ID}' LIMIT 1;" \
@@ -36,8 +40,9 @@ if [ -z "$TITLE" ] && [[ "$CONV_ID" =~ ^[0-9a-fA-F-]+$ ]] && command -v sqlite3 
     )"
     if [ -n "$DB_TITLE" ]; then
       TITLE="$(printf '%s' "$DB_TITLE" | tr '\r\n\t' '   ' | sed -E 's/  +/ /g; s/^ +//; s/ +$//')"
+      break
     fi
-  fi
+  done
 fi
 
 if [ -n "$TITLE" ]; then

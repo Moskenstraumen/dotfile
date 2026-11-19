@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Plain pipe-separated status line for Antigravity CLI (agy).
-# Segments: model | effort | cwd (depth 2) | git | sessionName | context | gemini usage | tasks
+# Segments: model | effort | cwd (depth 2) | git | context | gemini usage | tasks
 set -euo pipefail
 
 SEP=" | "
@@ -14,7 +14,6 @@ PAYLOAD="$(cat)"
   IFS= read -r VCS_TYPE
   IFS= read -r VCS_BRANCH
   IFS= read -r VCS_DIRTY
-  IFS= read -r TITLE
   IFS= read -r USED_PCT
   IFS= read -r CTX_WIN
   IFS= read -r QUOTA_STR
@@ -65,7 +64,6 @@ PAYLOAD="$(cat)"
     (.vcs.type // ""),
     (.vcs.branch // ""),
     (if .vcs.dirty == true then "true" elif .vcs.dirty == false then "false" else "" end),
-    ((.conversation_title // "") | gsub("[\\r\\n\\t]+"; " ")),
     (.context_window.used_percentage // 0),
     fmt_count(.context_window.context_window_size // 0),
     (
@@ -103,7 +101,7 @@ PAYLOAD="$(cat)"
     (.task_count // 0),
     (if (.subagents | type) == "array" then ([.subagents[] | select(.status == "running")] | length) else 0 end),
     (.terminal_width // 120)
-  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n\n0\n\n\n0\n0\n120\n'
+  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n0\n\n\n0\n0\n120\n'
 )
 
 SEGMENTS=()
@@ -180,15 +178,7 @@ if [ -n "$VCS_BRANCH" ]; then
   add_segment "$GIT_TEXT"
 fi
 
-# 5. sessionName
-if [ -n "$TITLE" ]; then
-  if [ "${#TITLE}" -gt 24 ]; then
-    TITLE="${TITLE:0:23}…"
-  fi
-  add_segment "$TITLE"
-fi
-
-# 6. context
+# 5. context
 PCT_INT="$(LC_NUMERIC=C awk -v p="${USED_PCT:-0}" 'BEGIN { printf "%d", (p < 0 ? 0 : p + 0.5) }')"
 if [ -n "$CTX_WIN" ]; then
   add_segment "${PCT_INT}%/${CTX_WIN}"
@@ -196,10 +186,10 @@ else
   add_segment "${PCT_INT}%"
 fi
 
-# 7. gemini quota usage
+# 6. gemini quota usage
 add_segment "$QUOTA_STR"
 
-# 8. running subagents / background tasks
+# 7. running subagents / background tasks
 if [ "${SUB_RUN:-0}" -gt 0 ]; then
   if [ "$SUB_RUN" -eq 1 ]; then
     add_segment "1 agent"

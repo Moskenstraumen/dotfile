@@ -1,6 +1,6 @@
 {
-  "defaultProvider": "stepcode",
-  "defaultModel": "stepcode-gpt-6.1-sol-eastus2",
+  "defaultProvider": "modelproxy",
+  "defaultModel": "gpt-6.1-sol-coding",
   "defaultThinkingLevel": "high",
   "doubleEscapeAction": "tree",
   "treeFilterMode": "user-only",

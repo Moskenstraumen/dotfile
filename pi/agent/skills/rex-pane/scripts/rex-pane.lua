@@ -81,49 +81,66 @@ if mode == "detached_exec" then
   end
 
   local bid = blk.block_id
-  local started = os.time()
-  local exit_code = nil
-
-  while true do
-    local proc = rex.block.call(TERMINAL, "process", { block_id = bid })
-    if proc and proc.last_exit ~= nil then
-      exit_code = proc.last_exit.exit_code or 0
-      break
-    end
-
-    local elapsed = os.time() - started
-    if elapsed >= timeout_sec then
-      local raw = read_full_terminal_text(bid, 262144)
-      rex.call("block.close", { block_id = bid })
-      return {
-        ok = false,
-        state = "timeout",
-        host = host,
-        message = string.format("detached command timed out after %ds", timeout_sec),
-        raw = raw,
-      }
-    end
-
-    local slice = math.min(2, math.max(0.2, timeout_sec - elapsed))
-    local ev = rex.wait("block_event", function(e, c)
-      return c.block_id == bid and e.name == "child_exited"
-    end, slice)
-    if ev and ev.exit_code ~= nil then
-      exit_code = ev.exit_code
-      break
-    end
+  local function close_detached_block()
+    local _, close_err = rex.call("block.close", {
+      session_id = rex.session_id,
+      block_id = bid,
+    })
+    return close_err
   end
 
-  local raw, fmt_err = read_full_terminal_text(bid, 983040)
-  rex.call("block.close", { block_id = bid })
-  return {
-    ok = true,
-    state = "done",
-    host = host,
-    exit_code = exit_code or 0,
-    raw = raw,
-    format_error = fmt_err,
-  }
+  local ok_run, result = pcall(function()
+    local started = os.time()
+    local exit_code = nil
+
+    while true do
+      local proc = rex.block.call(TERMINAL, "process", { block_id = bid })
+      if proc and proc.last_exit ~= nil then
+        exit_code = proc.last_exit.exit_code or 0
+        break
+      end
+
+      local elapsed = os.time() - started
+      if elapsed >= timeout_sec then
+        local raw = read_full_terminal_text(bid, 262144)
+        return {
+          ok = false,
+          state = "timeout",
+          host = host,
+          message = string.format("detached command timed out after %ds", timeout_sec),
+          raw = raw,
+        }
+      end
+
+      local slice = math.min(2, math.max(0.2, timeout_sec - elapsed))
+      local ev = rex.wait("block_event", function(e, c)
+        return c.block_id == bid and e.name == "child_exited"
+      end, slice)
+      if ev and ev.exit_code ~= nil then
+        exit_code = ev.exit_code
+        break
+      end
+    end
+
+    local raw, fmt_err = read_full_terminal_text(bid, 983040)
+    return {
+      ok = true,
+      state = "done",
+      host = host,
+      exit_code = exit_code or 0,
+      raw = raw,
+      format_error = fmt_err,
+    }
+  end)
+
+  local close_err = close_detached_block()
+  if not ok_run then
+    error(result, 0)
+  end
+  if close_err ~= nil then
+    result.close_error = tostring(close_err)
+  end
+  return result
 end
 
 local prompt = assert(args.prompt, "prompt is required")

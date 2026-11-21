@@ -46,8 +46,6 @@ cask "feishu"
 cask "font-maple-mono-nf-cn"
 cask "font-space-mono-nerd-font"
 cask "font-symbols-only-nerd-font"
-# Tool for multi-language users
-cask "input-source-pro"
 # Keyboard customiser
 cask "karabiner-elements"
 # Knowledge base that works on top of a local folder of plain text Markdown files

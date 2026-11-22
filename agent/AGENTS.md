@@ -41,6 +41,6 @@ Communicate, analyze, and report in a plain, restrained, peer-level tone. Apply 
 
 # Research records
 
-- Follow `~/.pi/agent/WORKLOG.md` to record investigations and experiments in Feishu (`https://wvixbzgc0u7.feishu.cn/wiki/JUDDwn3a1iwiXSkp9LMcL9Ysned`: `Algo`, `Data`, `Eval`, `Infra`) using each category's `实验记录模版` with `--as bot`, and maintain the document link in `~/.pi/agent/WORKLOG.md`.
-- Inside a delegated `rex-pane` session (`REX_PANE_CHILD=1`), Feishu documents and `~/.pi/agent/WORKLOG.md` are read-only; return findings to the main agent to write.
+- Read and follow `~/.pi/agent/skills/worklog/SKILL.md` before reading, creating, or updating any Feishu research record or its index.
+- Inside a delegated `rex-pane` session (`REX_PANE_CHILD=1`), Feishu documents and the worklog index are read-only; return findings to the main agent to write.
 - Never write experiment reports or report drafts to disk on any local or remote host.

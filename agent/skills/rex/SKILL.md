@@ -4,7 +4,7 @@ description: Use the rex CLI to manage Rex sessions, open tabs, arrange panes, r
 metadata:
   rex-stub: "2"
 ---
-<!-- Managed declaratively via dotfile/pi/skills/rex/SKILL.md -->
+<!-- Managed declaratively via dotfile/agent/skills/rex/SKILL.md -->
 
 Run `rex __internal skill --feature-session-naming=false` and follow the guide it prints. The guide comes from
 the installed Rex CLI, so it describes the commands available in that version.

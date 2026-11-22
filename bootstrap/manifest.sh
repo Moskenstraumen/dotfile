@@ -33,30 +33,41 @@ MANIFEST_REMOTE=(
 
 # Declarative leaves only; credentials, installed packages and runtime state stay local.
 MANIFEST_PI=(
-	"pi/agent/AGENTS.md|$HOME/.pi/agent/AGENTS.md"
-	"pi/agent/WORKLOG.md|$HOME/.pi/agent/WORKLOG.md"
-	"pi/agent/models.json|$HOME/.pi/agent/models.json"
-	"pi/agent/settings.json|$HOME/.pi/agent/settings.json"
-	"pi/agent/starline.json|$HOME/.pi/agent/starline.json"
-	"pi/agent/web-search.json|$HOME/.pi/agent/web-search.json"
-	"pi/agent/extensions/list-models.ts|$HOME/.pi/agent/extensions/list-models.ts"
-	"pi/agent/extensions/session-cleanup.ts|$HOME/.pi/agent/extensions/session-cleanup.ts"
-	"pi/agent/skills/rex/SKILL.md|$HOME/.pi/agent/skills/rex/SKILL.md"
+	"agent/AGENTS.md|$HOME/.pi/agent/AGENTS.md"
+	"agent/pi/models.json|$HOME/.pi/agent/models.json"
+	"agent/pi/settings.json|$HOME/.pi/agent/settings.json"
+	"agent/pi/starline.json|$HOME/.pi/agent/starline.json"
+	"agent/pi/web-search.json|$HOME/.pi/agent/web-search.json"
+	"agent/pi/extensions/list-models.ts|$HOME/.pi/agent/extensions/list-models.ts"
+	"agent/pi/extensions/session-cleanup.ts|$HOME/.pi/agent/extensions/session-cleanup.ts"
+	"agent/skills/rex/SKILL.md|$HOME/.pi/agent/skills/rex/SKILL.md"
+	"agent/skills/worklog/SKILL.md|$HOME/.pi/agent/skills/worklog/SKILL.md"
+	"agent/skills/worklog/INDEX.md|$HOME/.pi/agent/skills/worklog/INDEX.md"
+	"agent/skills/worklog/scripts/plot_dynamics.py|$HOME/.pi/agent/skills/worklog/scripts/plot_dynamics.py"
+	"agent/skills/worklog/scripts/lint_worklog.py|$HOME/.pi/agent/skills/worklog/scripts/lint_worklog.py"
 )
 
 # Orchestrator-only skills linked on the macOS entry point, never on remote workers.
 MANIFEST_PI_LOCAL=(
-	"pi/agent/skills/rex-pane/SKILL.md|$HOME/.pi/agent/skills/rex-pane/SKILL.md"
-	"pi/agent/skills/rex-pane/scripts/rex-pane|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane"
-	"pi/agent/skills/rex-pane/scripts/rex-pane.lua|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane.lua"
+	"agent/skills/rex-pane/SKILL.md|$HOME/.pi/agent/skills/rex-pane/SKILL.md"
+	"agent/skills/rex-pane/scripts/rex-pane|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane"
+	"agent/skills/rex-pane/scripts/rex-pane.lua|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane.lua"
 )
 
 # Declarative Gemini / Antigravity CLI leaves; credentials, conversations and runtime state stay local.
 MANIFEST_GEMINI=(
-	"pi/agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
-	"gemini/config/mcp_config.json|$HOME/.gemini/config/mcp_config.json"
-	"gemini/config/skills.json|$HOME/.gemini/config/skills.json"
-	"gemini/antigravity-cli/settings.json|$HOME/.gemini/antigravity-cli/settings.json"
-	"gemini/antigravity-cli/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
-	"gemini/antigravity-cli/title.sh|$HOME/.gemini/antigravity-cli/title.sh"
+	"agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
+	"agent/gemini/config/mcp_config.json|$HOME/.gemini/config/mcp_config.json"
+	"agent/gemini/config/skills.json|$HOME/.gemini/config/skills.json"
+	"agent/gemini/antigravity-cli/settings.json|$HOME/.gemini/antigravity-cli/settings.json"
+	"agent/gemini/antigravity-cli/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
+	"agent/gemini/antigravity-cli/title.sh|$HOME/.gemini/antigravity-cli/title.sh"
+	"agent/skills/rex/SKILL.md|$HOME/.gemini/config/skills/rex/SKILL.md"
+	"agent/skills/rex-pane/SKILL.md|$HOME/.gemini/config/skills/rex-pane/SKILL.md"
+	"agent/skills/rex-pane/scripts/rex-pane|$HOME/.gemini/config/skills/rex-pane/scripts/rex-pane"
+	"agent/skills/rex-pane/scripts/rex-pane.lua|$HOME/.gemini/config/skills/rex-pane/scripts/rex-pane.lua"
+	"agent/skills/worklog/SKILL.md|$HOME/.gemini/config/skills/worklog/SKILL.md"
+	"agent/skills/worklog/INDEX.md|$HOME/.gemini/config/skills/worklog/INDEX.md"
+	"agent/skills/worklog/scripts/plot_dynamics.py|$HOME/.gemini/config/skills/worklog/scripts/plot_dynamics.py"
+	"agent/skills/worklog/scripts/lint_worklog.py|$HOME/.gemini/config/skills/worklog/scripts/lint_worklog.py"
 )

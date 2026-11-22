@@ -53,6 +53,9 @@ ensure_real_directory() {
 ensure_real_directory "$GEMINI_ROOT"
 ensure_real_directory "$AGY_CLI_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rex"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rex-pane/scripts"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
 
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
 apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}

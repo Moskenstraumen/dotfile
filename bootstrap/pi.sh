@@ -59,6 +59,10 @@ ensure_real_directory() {
 ensure_real_directory "$PI_ROOT"
 chmod 700 "$PI_ROOT"
 ensure_real_directory "$PI_ROOT/skills/rex"
+ensure_real_directory "$PI_ROOT/skills/worklog/scripts"
+if [ -L "$PI_ROOT/WORKLOG.md" ]; then
+	rm -f "$PI_ROOT/WORKLOG.md"
+fi
 
 log "linking Pi config into $PI_ROOT"
 apply_manifest ${MANIFEST_PI[@]+"${MANIFEST_PI[@]}"}

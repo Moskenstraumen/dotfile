@@ -1,0 +1,35 @@
+# Declarative shared agent config, skills, and client-specific profiles;
+# credentials, sessions, installed packages, and runtime state stay local.
+*
+!.gitignore
+!/AGENTS.md
+!/pi/
+!/pi/models.json
+!/pi/settings.json
+!/pi/starline.json
+!/pi/web-search.json
+!/pi/extensions/
+!/pi/extensions/list-models.ts
+!/pi/extensions/session-cleanup.ts
+!/gemini/
+!/gemini/antigravity-cli/
+!/gemini/antigravity-cli/settings.json
+!/gemini/antigravity-cli/statusline.sh
+!/gemini/antigravity-cli/title.sh
+!/gemini/config/
+!/gemini/config/mcp_config.json
+!/gemini/config/skills.json
+!/skills/
+!/skills/rex/
+!/skills/rex/SKILL.md
+!/skills/rex-pane/
+!/skills/rex-pane/SKILL.md
+!/skills/rex-pane/scripts/
+!/skills/rex-pane/scripts/rex-pane
+!/skills/rex-pane/scripts/rex-pane.lua
+!/skills/worklog/
+!/skills/worklog/SKILL.md
+!/skills/worklog/INDEX.md
+!/skills/worklog/scripts/
+!/skills/worklog/scripts/plot_dynamics.py
+!/skills/worklog/scripts/lint_worklog.py

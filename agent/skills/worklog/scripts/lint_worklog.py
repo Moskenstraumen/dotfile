@@ -93,6 +93,11 @@ def lint_text(raw: str, allow_partial: bool = False) -> list[str]:
     errors: list[str] = []
     if "<callout" in raw:
         errors.append("format: callout block is forbidden")
+    if re.search(r'<img\b[^>]*\b(?:caption|alt)="[^"]+"', raw):
+        errors.append("format: image description/caption is forbidden; omit --caption and explain in prose")
+    for m in re.finditer(r"!\[([^\]]+)\]\([^\)]+\)", raw):
+        if m.group(1).strip():
+            errors.append(f"format: image description/alt text is forbidden ({m.group(1).strip()}); leave alt empty and explain in prose")
 
     text = normalize_input(raw)
     lines = text.splitlines()

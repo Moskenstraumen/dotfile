@@ -62,7 +62,8 @@ description: >-
 ### 行文、链接与标点
 - **白话纯文本**：简短直白、控制篇幅（descriptive，直接写清做了什么、怎么跑的、结果是多少，不写过程流水账）；不生造抽象中文术语，必要技术词直接写英文（如 prompt、rollout、verifier、shell、reward、loss、checkpoint）；小标题用具体环节或模块命名。
 - **短链格式**：外部链接统一写成 `dlc_link`、`tb_link`、`sb_link`、`git_link`、`eval_link` 等 `<type>_link` 短链。
-- **标点与禁用词**：标题使用纯文本，不加装饰分隔符；标题、正文与图注不使用间隔点字符（`·`）；行文并列用“和”“与”或顿号，斜线只用于路径、URL、代码、指标标识与必要除法，乘法用 `×`；正文、表头和图注**不使用“原始”一词**。
+- **图片不写 description / caption**：插入图片时禁止填写 `--caption` 或图片描述/alt 文本，图例、横轴与趋势说明统一写在正文段落中。
+- **标点与禁用词**：标题使用纯文本，不加装饰分隔符；标题与正文不使用间隔点字符（`·`）；行文并列用“和”“与”或顿号，斜线只用于路径、URL、代码、指标标识与必要除法，乘法用 `×`；正文与表头**不使用“原始”一词**。
 
 ---
 
@@ -112,7 +113,7 @@ dataset: /mnt/cpfs/...
 
 ## Training dynamics
 
-[涉及训练时贴出 scripts/plot_dynamics.py 生成的真实训练曲线，标明横轴（step / critic step）与图例颜色对应，附 tb_link 或 sb_link 并用一两句说明趋势与异常。]
+[涉及训练时贴出 scripts/plot_dynamics.py 生成的真实训练曲线（不给图片写 description / caption），在正文标明横轴（step / critic step）与图例颜色对应，附 tb_link 或 sb_link 并用一两句说明趋势与异常。]
 
 [未训练时直接写“不适用：本次未训练”，按需记一句耗时、单测或资源核验结果。]
 
@@ -176,9 +177,9 @@ ckpt_dir: /mnt/cpfs/...
    mkdir -p /tmp/wl_figs
    ~/.pi/agent/skills/rex-pane/scripts/rex-pane --host ali --max-bytes 4000000      --exec 'tar -C /tmp/wl_figs -czf - . | base64 | tr -d "\n"; rm -rf /tmp/wl_figs'      | tail -n 1 | base64 -d | tar -xzf - -C /tmp/wl_figs
    OBJ_TOKEN="$(lark-cli wiki +node-get --node-token "<wiki_token>" --as bot --format json | jq -r '.data.obj_token')"
-   # 逐图插入文末并收集返回的 block_id，再用 block_move_after 移至 Training dynamics 段落之后
-   (cd /tmp/wl_figs && lark-cli docs +media-insert --as bot --doc "$OBJ_TOKEN" --file ./reward.png --caption "...")
+   # 逐图插入文末（禁止传 --caption，不给图片写 description），收集返回的 block_id 后用 block_move_after 移至 Training dynamics 段落之后
+   (cd /tmp/wl_figs && lark-cli docs +media-insert --as bot --doc "$OBJ_TOKEN" --file ./reward.png)
    lark-cli docs +update --as bot --doc "<wiki_url>" --command block_move_after --block-id "<anchor_block_id>" --src-block-ids "<blk1,blk2,...>"
    rm -rf /tmp/wl_figs
    ```
-3. **图注与文字说明**：图例名称须与表格第 1 列（真实 `exp_name` 或 `run_name`）一致，并在图片旁注明横轴口径（尤其 `critic.png` 为 `critic step`）及曲线趋势。
+3. **正文说明（不写图片 description）**：不给图片添加 caption 或 description；在正文段落说明图例与表格第 1 列（真实 `exp_name` 或 `run_name`）的对应关系、横轴口径（尤其 `critic.png` 为 `critic step`）及曲线趋势。

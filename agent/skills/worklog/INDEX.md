@@ -24,5 +24,4 @@
 
 - [飞书目录](https://wvixbzgc0u7.feishu.cn/wiki/Tucxw8ApYiiTUskfSRZcRaATnDc)
 - [阿里云训练 -> Stepmind部署SOP](https://wvixbzgc0u7.feishu.cn/wiki/LWaLwIryXiLEDsknG3ncA6rcnib)
-- [Queue checkpoint归档](https://wvixbzgc0u7.feishu.cn/wiki/G3MmwFl6pijMazk5T3dc4t1qnod)
 - [Harbor Codex PTC RL](https://wvixbzgc0u7.feishu.cn/wiki/KM14wso2TiPip5kN5Kqc5ItBngd)

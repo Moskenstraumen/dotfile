@@ -149,11 +149,11 @@ ckpt_dir: /mnt/cpfs/...
 
 画图脚本位于 `~/.pi/agent/skills/worklog/scripts/plot_dynamics.py`，指标分组严格对齐 `ali:6006` TensorBoard 的自动置顶预设：
 
-- **`rl` 预设（12 个置顶标量，分 4 图）**：
+- **`rl` 预设（11 个置顶标量，分 4 图）**：
   - `reward.png`：`harbor_selected/overall/native_accuracy`、`harbor_selected/overall/penalty_turns/sample_rate`、`harbor_selected/overall/total_generated_tokens_per_sample/mean`、`harbor_selected/overall/total_turns_per_sample/mean`
-  - `actor.png`：`Actor-inner/ppo_loss`、`Actor-inner/grad_norm`、`Actor-inner/ref_loss`
-  - `critic.png`：`Critic-inner/loss`、`Critic-inner/grad_norm`（横轴标为 `critic step`，不与 PPO iter 混淆）
-  - `offpolicy.png`：`kl_with_sample_dist`、`policy_rollout_version_gap/mean`、`tis_clip_fraction/all_tis_clip_fraction_sample`
+  - `train.png`：`Actor-inner/grad_norm`、`iteration_time`
+  - `critic.png`：`Critic-inner/loss`（横轴标为 `critic step`，不与 PPO iter 混淆）
+  - `offpolicy.png`：`policy_rollout_version_gap/mean`、`sampling_logprob_diff`、`tis_clip_fraction/all_tis_clip_fraction_sample`、`tis_clip_fraction/all_tis_clip_fraction_token`
 - **`mopd` 预设（12 个置顶标量，分 4 图）**：
   - `train.png`：`train/full_vocab_loss`、`train/top1_agree`、`train/actor_grad_norm`、`train/entropy/actor`
   - `rollout.png`：`rollout/tokens/mean`、`rollout/truncated_rate`、`rollout/policy_rollout_version_gap/mean`
@@ -162,7 +162,7 @@ ckpt_dir: /mnt/cpfs/...
 
 ### 标准执行步骤（`ali` 出图 -> `mac` 插图 -> 立即清理）
 
-1. **在 `ali` 生成 PNG、标量摘要与置顶 `tb_link`**（`ali` 系统 `python3` 已含 `matplotlib` 与 `tensorboard`；支持传相对 `<exp_name>/<run_name>` 或绝对路径，也支持 `--layout grid` 输出单张 3×4 总览图、`--smooth 0.6` 叠加 EMA、`--extra group=tag1,tag2` 追加标量）：
+1. **在 `ali` 生成 PNG、标量摘要与置顶 `tb_link`**（`ali` 系统 `python3` 已含 `matplotlib` 与 `tensorboard`；支持传相对 `<exp_name>/<run_name>` 或绝对路径，也支持 `--layout grid` 输出单张总览图、`--smooth 0.6` 叠加 EMA、`--extra group=tag1,tag2` 追加标量）：
    ```bash
    ~/.pi/agent/skills/rex-pane/scripts/rex-pane --host ali \
      --cwd /mnt/cpfs/cache/xuyucheng/runs/tensorboard \

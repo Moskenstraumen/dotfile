@@ -12,8 +12,8 @@ Usage:
         [--tb-root /mnt/cpfs/cache/xuyucheng/runs/tensorboard]
         [--summary] [--tb-url]
 
-Presets mirror the exact 12 RL_TAGS and 12 MOPD_TAGS auto-pinned on ali:6006:
-  rl:   reward (4), actor (3), critic (2, independent critic step axis), offpolicy (3)
+Presets mirror the exact 11 RL_TAGS and 12 MOPD_TAGS auto-pinned on ali:6006:
+  rl:   reward (4), train (2), critic (1, independent critic step axis), offpolicy (4)
   mopd: train (4), rollout (3), offpolicy (3), system (2)
 """
 
@@ -40,7 +40,7 @@ from tensorboard.backend.event_processing import event_accumulator
 TB_BASE = "https://dsw-gateway-cn-wulanchabu.data.aliyun.com/dsw-1007063/proxy/6006/"
 DEFAULT_TB_ROOT = "/mnt/cpfs/cache/xuyucheng/runs/tensorboard"
 
-# Exact 12 RL and 12 MOPD tags auto-pinned on ali:6006 TensorBoard.
+# Exact 11 RL and 12 MOPD tags auto-pinned on ali:6006 TensorBoard.
 # Each group is (strip_prefix, x_label, [tags...]).
 PRESET_GROUPS: dict[str, dict[str, tuple[str, str, list[str]]]] = {
     "rl": {
@@ -54,13 +54,12 @@ PRESET_GROUPS: dict[str, dict[str, tuple[str, str, list[str]]]] = {
                 "harbor_selected/overall/total_turns_per_sample/mean",
             ],
         ),
-        "actor": (
-            "Actor-inner/",
+        "train": (
+            "",
             "step",
             [
-                "Actor-inner/ppo_loss",
                 "Actor-inner/grad_norm",
-                "Actor-inner/ref_loss",
+                "iteration_time",
             ],
         ),
         "critic": (
@@ -68,16 +67,16 @@ PRESET_GROUPS: dict[str, dict[str, tuple[str, str, list[str]]]] = {
             "critic step",
             [
                 "Critic-inner/loss",
-                "Critic-inner/grad_norm",
             ],
         ),
         "offpolicy": (
             "",
             "step",
             [
-                "kl_with_sample_dist",
                 "policy_rollout_version_gap/mean",
+                "sampling_logprob_diff",
                 "tis_clip_fraction/all_tis_clip_fraction_sample",
+                "tis_clip_fraction/all_tis_clip_fraction_token",
             ],
         ),
     },
@@ -149,6 +148,7 @@ SHORT_TITLES = {
     "harbor_selected/overall/total_generated_tokens_per_sample/mean": "generated_tokens/mean",
     "harbor_selected/overall/total_turns_per_sample/mean": "turns/mean",
     "tis_clip_fraction/all_tis_clip_fraction_sample": "tis_clip_fraction/sample",
+    "tis_clip_fraction/all_tis_clip_fraction_token": "tis_clip_fraction/token",
     "policy_rollout_version_gap/mean": "version_gap/mean",
     "rollout/policy_rollout_version_gap/mean": "version_gap/mean",
     "offpolicy/full_vocab_turn_logratio_mean": "turn_logratio_mean",
@@ -544,7 +544,7 @@ def main() -> int:
         print_summary(runs, all_expected_tags, args.x_min, args.x_max)
 
     if args.tb_url:
-        print("\ntb_url:", build_tb_url([p for _, p in parsed], all_plotted_tags, args.tb_root))
+        print("\ntb_url:", build_tb_url([p for _, p in parsed], sorted(all_plotted_tags), args.tb_root))
 
     return 0 if written else 1
 

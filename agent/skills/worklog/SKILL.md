@@ -173,12 +173,12 @@ ckpt_dir: /mnt/cpfs/...
    ```
 2. **拉回 `mac` 瞬时目录并插入目标章节**（`docs +media-insert` 仅接受底层 `obj_token`、不支持 `/wiki/...` URL，且固定插在文末，随后用 `block_move_after` 移入 `Training dynamics` 节；`--file` 仅接受相对 CWD 的 `./...` 路径；插完立即删除 `mac` 与 `ali` 上的 `/tmp/wl_figs`）：
    ```bash
-   mkdir -p /tmp/wl_figs && scp ali:/tmp/wl_figs/*.png /tmp/wl_figs/
+   mkdir -p /tmp/wl_figs
+   ~/.pi/agent/skills/rex-pane/scripts/rex-pane --host ali --max-bytes 4000000      --exec 'tar -C /tmp/wl_figs -czf - . | base64 | tr -d "\n"; rm -rf /tmp/wl_figs'      | tail -n 1 | base64 -d | tar -xzf - -C /tmp/wl_figs
    OBJ_TOKEN="$(lark-cli wiki +node-get --node-token "<wiki_token>" --as bot --format json | jq -r '.data.obj_token')"
    # 逐图插入文末并收集返回的 block_id，再用 block_move_after 移至 Training dynamics 段落之后
    (cd /tmp/wl_figs && lark-cli docs +media-insert --as bot --doc "$OBJ_TOKEN" --file ./reward.png --caption "...")
    lark-cli docs +update --as bot --doc "<wiki_url>" --command block_move_after --block-id "<anchor_block_id>" --src-block-ids "<blk1,blk2,...>"
    rm -rf /tmp/wl_figs
-   ~/.pi/agent/skills/rex-pane/scripts/rex-pane --host ali --exec 'rm -rf /tmp/wl_figs'
    ```
 3. **图注与文字说明**：图例名称须与表格第 1 列（真实 `exp_name` 或 `run_name`）一致，并在图片旁注明横轴口径（尤其 `critic.png` 为 `critic step`）及曲线趋势。

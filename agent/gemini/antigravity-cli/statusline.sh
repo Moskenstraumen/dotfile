@@ -6,6 +6,16 @@ set -euo pipefail
 SEP=" | "
 PAYLOAD="$(cat)"
 
+SETTINGS_JSON=""
+if [[ "$PAYLOAD" == *[Oo]rchestrator* ]]; then
+  SETTINGS_PATH="${HOME}/.gemini/antigravity-cli/settings.json"
+  if [[ "$PAYLOAD" =~ \"transcript_path\"[[:space:]]*:[[:space:]]*\"([^\"]+)/brain/ ]]; then
+    CANDIDATE_SETTINGS="${BASH_REMATCH[1]}/settings.json"
+    [ -r "$CANDIDATE_SETTINGS" ] && SETTINGS_PATH="$CANDIDATE_SETTINGS"
+  fi
+  [ -r "$SETTINGS_PATH" ] && SETTINGS_JSON="$(<"$SETTINGS_PATH")"
+fi
+
 {
   IFS= read -r STATE
   IFS= read -r MODEL_NAME
@@ -21,7 +31,7 @@ PAYLOAD="$(cat)"
   IFS= read -r SUB_RUN
   IFS= read -r COLS
 } < <(
-  printf '%s' "$PAYLOAD" | jq -r '
+  printf '%s' "$PAYLOAD" | jq -r --arg settings "$SETTINGS_JSON" '
     def fmt_count($v):
       if ($v // 0) <= 0 then ""
       elif $v < 1000 then "\($v | floor)"
@@ -57,9 +67,46 @@ PAYLOAD="$(cat)"
       elif $tag == "wk" then 2
       else 3
       end;
+    def is_orchestrator_model($m):
+      (($m.id // "") | ascii_downcase | startswith("gemini-pro-orchestrator"))
+      or (($m.display_name // "") | startswith("Orchestrator"));
+    def parse_orchestrator_planner($raw):
+      ($raw | sub("^ +"; "") | sub(" +$"; "")) as $p |
+      if $p == "" then null
+      elif ($p | test("\\((low|medium|high|xhigh|max)\\)$"; "i")) then
+        ($p | capture("^(?<base>.*?)\\s*\\((?<eff>low|medium|high|xhigh|max)\\)$"; "i")) as $m |
+        {
+          label: ($m.base | sub("^Gemini\\s+[0-9.]+\\s+"; "")),
+          effort: ($m.eff | ascii_downcase)
+        }
+      elif ($p | test("-(low|medium|high|xhigh|max)$"; "i")) then
+        ($p | capture("^(?<base>.*)-(?<eff>low|medium|high|xhigh|max)$"; "i")) as $m |
+        {
+          label: (
+            if ($m.base | test("^gemini-[0-9.]+-[a-z0-9]+$"; "i")) then
+              ($m.base | sub("^gemini-[0-9.]+-"; ""; "i") | (.[0:1] | ascii_upcase) + (.[1:] | ascii_downcase))
+            else $m.base end
+          ),
+          effort: ($m.eff | ascii_downcase)
+        }
+      else
+        {
+          label: ($p | sub("^Gemini\\s+[0-9.]+\\s+"; "")),
+          effort: ""
+        }
+      end;
+    (
+      if (.model | type) == "object" and is_orchestrator_model(.model) then
+        parse_orchestrator_planner(
+          .orchestrator.planner
+          // (($settings | try fromjson catch {}) | .orchestrator.planner)
+          // ""
+        )
+      else null end
+    ) as $orch |
     (.agent_state // "idle"),
-    (.model.display_name // .model.id // ""),
-    (.model.effort // ""),
+    (if $orch != null and $orch.label != "" then "Orchestrator (\($orch.label))" else (.model.display_name // .model.id // "") end),
+    (if (.model.effort // "") != "" then .model.effort elif $orch != null then $orch.effort else "" end),
     (.workspace.current_dir // .cwd // ""),
     (.vcs.type // ""),
     (.vcs.branch // ""),

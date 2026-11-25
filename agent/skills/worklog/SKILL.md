@@ -25,9 +25,9 @@ description: >-
    - 用 `lark-cli docs +fetch --as bot` 只读取待修改区段（`--scope outline` / `section` / `range`）。同一日期条目的后续进展直接原地更新，不重复追加新条目；仅局部 patch 目标条目及直接摘要，不整篇覆盖，不自动重整旧条目。
 5. **按模版起草并强制通过 Lint**
    - 严格套用第 3 节条目骨架与分区字段。
-   - 写入飞书前，通过 stdin 运行 [scripts/lint_worklog.py](./scripts/lint_worklog.py)（不落盘草稿）：
+   - 写入飞书前，通过 stdin 运行本 skill 目录下的 [scripts/lint_worklog.py](./scripts/lint_worklog.py)（不落盘草稿；`agy` 下为 `~/.gemini/config/skills/worklog`，Pi 下为 `~/.pi/agent/skills/worklog`）：
      ```bash
-     python3 ~/.pi/agent/skills/worklog/scripts/lint_worklog.py <<'EOF'
+     python3 <worklog-skill-dir>/scripts/lint_worklog.py <<'EOF'
      # 2026-11-22 WIP ...
      ...
      EOF
@@ -147,7 +147,7 @@ ckpt_dir: /mnt/cpfs/...
 
 ## 4. Training dynamics 画图与插图流程
 
-画图脚本位于 `~/.pi/agent/skills/worklog/scripts/plot_dynamics.py`，指标分组严格对齐 `ali:6006` TensorBoard 的自动置顶预设：
+画图脚本在远端 `ali` 上位于 `~/.pi/agent/skills/worklog/scripts/plot_dynamics.py`（`mac` 侧调度使用当前客户端自己的 `<rex-pane-skill-dir>/scripts/rex-pane`），指标分组严格对齐 `ali:6006` TensorBoard 的自动置顶预设：
 
 - **`rl` 预设（11 个置顶标量，分 4 图）**：
   - `reward.png`：`harbor_selected/overall/native_accuracy`、`harbor_selected/overall/penalty_turns/sample_rate`、`harbor_selected/overall/total_generated_tokens_per_sample/mean`、`harbor_selected/overall/total_turns_per_sample/mean`
@@ -164,7 +164,7 @@ ckpt_dir: /mnt/cpfs/...
 
 1. **在 `ali` 生成 PNG、标量摘要与置顶 `tb_link`**（`ali` 系统 `python3` 已含 `matplotlib` 与 `tensorboard`；支持传相对 `<exp_name>/<run_name>` 或绝对路径，也支持 `--layout grid` 输出单张总览图、`--smooth 0.6` 叠加 EMA、`--extra group=tag1,tag2` 追加标量）：
    ```bash
-   ~/.pi/agent/skills/rex-pane/scripts/rex-pane --host ali \
+   <rex-pane-skill-dir>/scripts/rex-pane --host ali \
      --cwd /mnt/cpfs/cache/xuyucheng/runs/tensorboard \
      --exec 'python3 ~/.pi/agent/skills/worklog/scripts/plot_dynamics.py \
        /tmp/wl_figs \
@@ -175,7 +175,7 @@ ckpt_dir: /mnt/cpfs/...
 2. **拉回 `mac` 瞬时目录并插入目标章节**（`docs +media-insert` 仅接受底层 `obj_token`、不支持 `/wiki/...` URL，且固定插在文末，随后用 `block_move_after` 移入 `Training dynamics` 节；`--file` 仅接受相对 CWD 的 `./...` 路径；插完立即删除 `mac` 与 `ali` 上的 `/tmp/wl_figs`）：
    ```bash
    mkdir -p /tmp/wl_figs
-   ~/.pi/agent/skills/rex-pane/scripts/rex-pane --host ali --max-bytes 4000000      --exec 'tar -C /tmp/wl_figs -czf - . | base64 | tr -d "\n"; rm -rf /tmp/wl_figs'      | tail -n 1 | base64 -d | tar -xzf - -C /tmp/wl_figs
+   <rex-pane-skill-dir>/scripts/rex-pane --host ali --max-bytes 4000000      --exec 'tar -C /tmp/wl_figs -czf - . | base64 | tr -d "\n"; rm -rf /tmp/wl_figs'      | tail -n 1 | base64 -d | tar -xzf - -C /tmp/wl_figs
    OBJ_TOKEN="$(lark-cli wiki +node-get --node-token "<wiki_token>" --as bot --format json | jq -r '.data.obj_token')"
    # 逐图插入文末（禁止传 --caption，不给图片写 description），收集返回的 block_id 后用 block_move_after 移至 Training dynamics 段落之后
    (cd /tmp/wl_figs && lark-cli docs +media-insert --as bot --doc "$OBJ_TOKEN" --file ./reward.png)

@@ -178,9 +178,32 @@ elif not baseline_file and baseline > 0 and len(matches) > 1:
 
 raw_lines = non_empty_lines(path)
 
+auto_label_re = re.compile(r"^pi:[0-9a-f]{8}$")
+last_custom_name = ""
+last_any_name = ""
+for ln in raw_lines:
+    try:
+        meta = json.loads(ln)
+    except Exception:
+        continue
+    if meta.get("type") == "session_info":
+        nm = meta.get("name")
+        if isinstance(nm, str) and nm.strip():
+            nm = nm.strip()
+            last_any_name = nm
+            if not auto_label_re.match(nm):
+                last_custom_name = nm
+session_name = last_custom_name or last_any_name
+
 total = len(raw_lines)
 if total <= baseline:
-    print(json.dumps({"found": True, "session_file": path, "settled": False, "total_lines": total}))
+    print(json.dumps({
+        "found": True,
+        "session_file": path,
+        "session_name": session_name,
+        "settled": False,
+        "total_lines": total,
+    }, ensure_ascii=False))
     sys.exit(0)
 
 new_entries = []
@@ -196,7 +219,13 @@ for i, obj in enumerate(new_entries):
         last_user_idx = i
 
 if last_user_idx < 0:
-    print(json.dumps({"found": True, "session_file": path, "settled": False, "total_lines": total}))
+    print(json.dumps({
+        "found": True,
+        "session_file": path,
+        "session_name": session_name,
+        "settled": False,
+        "total_lines": total,
+    }, ensure_ascii=False))
     sys.exit(0)
 
 tail = new_entries[last_user_idx + 1:]
@@ -266,25 +295,37 @@ if open_ask_calls:
     questions = questions if isinstance(questions, list) else []
     first_q = "waiting on ask_user_question"
     q_blocks = []
-    for q in questions:
+    q_meta = []
+    for q_idx, q in enumerate(questions):
         if not isinstance(q, dict):
             continue
         q_text = str(q.get("question") or "").strip()
         if q_text and first_q == "waiting on ask_user_question":
             first_q = q_text.splitlines()[0]
         hdr = f"[{q.get('header')}] " if q.get("header") else ""
-        lines_out = [f"### {hdr}{q_text}".strip()]
-        for opt in (q.get("options") or []):
-            if isinstance(opt, dict):
-                desc = f" — {opt.get('description')}" if opt.get("description") else ""
-                lines_out.append(f"- **{opt.get('label', '')}**{desc}")
+        multi = " (multi-select)" if q.get("multiSelect") else ""
+        lines_out = [f"### {hdr}{q_text}{multi}".strip()]
+        opts = [opt for opt in (q.get("options") or []) if isinstance(opt, dict)]
+        for opt_idx, opt in enumerate(opts, 1):
+            desc = f" — {opt.get('description')}" if opt.get("description") else ""
+            lines_out.append(f"{opt_idx}. **{opt.get('label', '')}**{desc}")
         q_blocks.append("\n".join(lines_out))
+        q_meta.append({
+            "index": q_idx,
+            "header": str(q.get("header") or ""),
+            "question": q_text,
+            "multi_select": bool(q.get("multiSelect")),
+            "option_count": len(opts),
+            "options": [str(opt.get("label") or "") for opt in opts],
+        })
     formatted = "\n\n".join([*ctx_parts, *q_blocks]).strip()
     blocked = {
         "kind": "question",
         "tool": "ask_user_question",
+        "tool_call_id": ask_call.get("id") or "",
         "message": first_q,
         "formatted": formatted,
+        "questions": q_meta,
     }
 
 has_tool_call = False
@@ -311,6 +352,7 @@ settled = (
 print(json.dumps({
     "found": True,
     "session_file": path,
+    "session_name": session_name,
     "total_lines": total,
     "settled": settled,
     "blocked": blocked,
@@ -348,20 +390,6 @@ def rex_prefix(host: str) -> list[str]:
     return ["rex"] if host in ("mac", "local", "") else ["rex", "-S", host]
 
 
-def resolve_rex_session(host: str, explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    prefix = rex_prefix(host)
-    proc = subprocess.run([*prefix, "ls", "--json"], capture_output=True, text=True, check=True)
-    sessions = (json.loads(proc.stdout) or {}).get("sessions") or []
-    if sessions:
-        return sessions[0]["session_id"]
-    created = subprocess.run(
-        [*prefix, "new", "work", "--json"], capture_output=True, text=True, check=True
-    )
-    return json.loads(created.stdout)["session_id"]
-
-
 def default_cwd(host: str) -> str:
     if host == "ali":
         return "/mnt/cpfs/xuyucheng-fileset"
@@ -384,13 +412,13 @@ def parse_read_spec(spec: str) -> dict:
     return {"path": spec, "start": None, "end": None}
 
 
-def run_lua(host: str, rex_session: str, payload: dict) -> dict:
+def run_lua(host: str, payload: dict) -> dict:
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
         json.dump(payload, tf, ensure_ascii=False)
         args_path = tf.name
     try:
         proc = subprocess.run(
-            [*rex_prefix(host), "do", "-s", rex_session, str(LUA_SCRIPT), "--args", f"@{args_path}"],
+            [*rex_prefix(host), "do", str(LUA_SCRIPT), "--args", f"@{args_path}"],
             capture_output=True,
             text=True,
         )
@@ -414,7 +442,7 @@ def extract_detached_envelope(raw_screen: str) -> dict:
     return json.loads(base64.b64decode(b64).decode("utf-8"))
 
 
-def handle_detached(args: argparse.Namespace, rex_session: str) -> int:
+def handle_detached(args: argparse.Namespace) -> int:
     cwd = args.cwd or default_cwd(args.host)
     timeout_sec = args.timeout if args.timeout is not None else 60
 
@@ -439,6 +467,8 @@ def handle_detached(args: argparse.Namespace, rex_session: str) -> int:
     lua_payload = {
         "mode": "detached_exec",
         "host": args.host,
+        "rex_session": args.rex_session or "",
+        "close_window": args.close_window or "",
         "cwd": cwd,
         "label": label,
         "timeout_sec": timeout_sec + 5,
@@ -447,7 +477,7 @@ def handle_detached(args: argparse.Namespace, rex_session: str) -> int:
     }
 
     try:
-        outer = run_lua(args.host, rex_session, lua_payload)
+        outer = run_lua(args.host, lua_payload)
     except RuntimeError as exc:
         sys.stderr.write(str(exc).rstrip() + "\n")
         return 1
@@ -516,20 +546,147 @@ def handle_detached(args: argparse.Namespace, rex_session: str) -> int:
     return 0 if inner.get("ok") else 1
 
 
+def build_answer_plan(
+    args: argparse.Namespace,
+    questions: list[dict],
+) -> dict:
+    if args.cancel:
+        return {"cancel": True, "answers": [], "global_note": ""}
+
+    if args.answer_json:
+        raw = json.loads(args.answer_json)
+        if not isinstance(raw, dict):
+            raise ValueError("--answer-json must be a JSON object")
+        if raw.get("cancel"):
+            return {"cancel": True, "answers": [], "global_note": str(raw.get("global_note") or "")}
+        raw_answers = raw.get("answers")
+        if not isinstance(raw_answers, list) or len(raw_answers) != len(questions):
+            raise ValueError(
+                f"--answer-json answers length ({len(raw_answers) if isinstance(raw_answers, list) else 'invalid'}) "
+                f"must match question count ({len(questions)})"
+            )
+        plan_answers = []
+        for idx, (item, q) in enumerate(zip(raw_answers, questions)):
+            if not isinstance(item, dict):
+                raise ValueError(f"answers[{idx}] must be an object")
+            opts = item.get("options") or []
+            if not isinstance(opts, list) or not all(isinstance(x, int) for x in opts):
+                raise ValueError(f"answers[{idx}].options must be a list of 1-based integers")
+            text = str(item.get("text") or "").strip()
+            note = str(item.get("note") or "").strip()
+            opt_count = int(q.get("option_count") or 0)
+            for k in opts:
+                if k < 1 or k > opt_count:
+                    raise ValueError(f"question {idx + 1}: option {k} out of range 1..{opt_count}")
+            if not q.get("multi_select"):
+                if len(opts) > 1:
+                    raise ValueError(f"question {idx + 1} is single-select; got multiple options {opts}")
+                if opts and text:
+                    raise ValueError(f"question {idx + 1} is single-select; pass options or text, not both")
+            if not opts and not text:
+                raise ValueError(f"question {idx + 1} needs an option index or custom text")
+            plan_answers.append({
+                "options": opts,
+                "text": text,
+                "note": note,
+                "multi_select": bool(q.get("multi_select")),
+                "option_count": opt_count,
+            })
+        return {
+            "cancel": False,
+            "answers": plan_answers,
+            "global_note": str(raw.get("global_note") or args.answer_note or "").strip(),
+        }
+
+    raw_vals = args.answers or []
+    if len(raw_vals) != len(questions):
+        raise ValueError(
+            f"expected {len(questions)} --answer value(s) for this questionnaire, got {len(raw_vals)}"
+        )
+    plan_answers = []
+    single_q_note = (args.answer_note or "").strip() if len(questions) == 1 else ""
+    global_note = (args.answer_note or "").strip() if len(questions) > 1 else ""
+    for idx, (val, q) in enumerate(zip(raw_vals, questions)):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"question {idx + 1}: empty --answer value")
+        opt_count = int(q.get("option_count") or 0)
+        multi = bool(q.get("multi_select"))
+        opts: list[int] = []
+        text = ""
+        if multi and re.fullmatch(r"\d+(?:\s*,\s*\d+)*", s):
+            parsed = [int(p.strip()) for p in s.split(",")]
+            if all(1 <= k <= opt_count for k in parsed):
+                opts = list(dict.fromkeys(parsed))
+            else:
+                text = s
+        elif not multi and re.fullmatch(r"\d+", s) and 1 <= int(s) <= opt_count:
+            opts = [int(s)]
+        else:
+            text = s
+        plan_answers.append({
+            "options": opts,
+            "text": text,
+            "note": single_q_note if idx == 0 else "",
+            "multi_select": multi,
+            "option_count": opt_count,
+        })
+    return {
+        "cancel": False,
+        "answers": plan_answers,
+        "global_note": global_note,
+    }
+
+
+def print_pi_result(result: dict, fallback_label: str, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        header = [
+            f"[rex-pane] host={result.get('host')} state={result.get('state')} name={result.get('label') or fallback_label} session_id={result.get('pi_session_id')}",
+        ]
+        if result.get("kept_open"):
+            loc = f"window_id={result.get('window_id')} block_id={result.get('block_id')}"
+            if result.get("tool_call_id"):
+                loc += f" tool_call_id={result.get('tool_call_id')}"
+            header.append(loc)
+        if result.get("message"):
+            header.append(f"message={result.get('message')}")
+        print(" | ".join(header))
+        print("---")
+        if result.get("reply"):
+            print(result["reply"])
+        elif result.get("screen"):
+            print(result["screen"])
+    return 0 if result.get("ok") else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="ali", help="Target host label: ali, stepmind, or mac")
     ap.add_argument("--cwd", help="Working directory on the target host")
-    ap.add_argument("--name", help="Tab/block label in Rex")
+    ap.add_argument("--name", help="Tab/block label in Rex (required for new interactive Pi panes; inherited on --session-id resume)")
     ap.add_argument("--prompt", help="Task prompt for interactive Pi (if omitted, read from stdin)")
-    ap.add_argument("--session-id", help="Pi session ID (omit to create new; pass to resume)")
+    ap.add_argument("--session-id", help="Pi session ID (omit to create new; pass to resume or answer)")
     ap.add_argument("--rex-session", help="Specific Rex session ID or label on target host")
+    ap.add_argument("--window-id", help="Existing Rex window ID to answer/attach to")
+    ap.add_argument("--block-id", help="Existing Rex block ID to answer/attach to (optional if --window-id is given)")
+    ap.add_argument(
+        "--answer",
+        dest="answers",
+        action="append",
+        metavar="CHOICE_OR_TEXT",
+        help="Answer an open ask_user_question in place (1-based option index, comma-separated for multi-select, or custom text; repeatable for multi-question)",
+    )
+    ap.add_argument("--answer-note", default="", help="Optional note for --answer (question note for single question, global note for multi-question)")
+    ap.add_argument("--answer-json", default="", help="Structured JSON answer payload for ask_user_question")
+    ap.add_argument("--cancel", action="store_true", help="Cancel an open ask_user_question in place (sends Esc) and wait for Pi to settle")
     ap.add_argument("--model", default="", help="Optional Pi model override (e.g. modelproxy/gpt-6-astra)")
     ap.add_argument("--thinking", default="", help="Optional thinking level (low, medium, high, xhigh)")
     ap.add_argument("--keep-open", action="store_true", help="Keep Rex tab open after completion")
     ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (default: 3600 for Pi, 60 for --exec/--read)")
     ap.add_argument("--json", action="store_true", help="Print raw JSON result")
-    ap.add_argument("--close-window", help="Close a kept-open Rex window ID on --host and exit")
+    ap.add_argument("--close-window", help="Close a kept-open Rex window ID on --host (standalone or before a follow-up action)")
     ap.add_argument(
         "--read",
         dest="read_specs",
@@ -569,41 +726,136 @@ def main() -> int:
     if args.exec_cmd is not None and args.read_specs:
         ap.error("--exec and --read are mutually exclusive")
 
-    rex_session = resolve_rex_session(args.host, args.rex_session)
+    is_answer_mode = bool(args.answers or args.answer_json or args.cancel)
+    if is_answer_mode and (args.exec_cmd is not None or args.read_specs):
+        ap.error("--answer/--cancel cannot be combined with --exec or --read")
 
-    if args.close_window:
-        subprocess.run(
-            [*rex_prefix(args.host), "window", "close", "-s", rex_session, args.close_window],
-            check=True,
-        )
+    stdin_prompt = None
+    if (
+        not is_answer_mode
+        and args.exec_cmd is None
+        and not args.read_specs
+        and args.prompt is None
+        and not sys.stdin.isatty()
+    ):
+        stdin_prompt = sys.stdin.read()
+
+    has_follow_up = (
+        is_answer_mode
+        or args.exec_cmd is not None
+        or bool(args.read_specs)
+        or (args.prompt is not None and bool(args.prompt.strip()))
+        or bool(stdin_prompt and stdin_prompt.strip())
+    )
+
+    if args.close_window and not has_follow_up:
+        try:
+            res = run_lua(args.host, {
+                "mode": "close_window",
+                "host": args.host,
+                "rex_session": args.rex_session or "",
+                "close_window": args.close_window,
+            })
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc).rstrip() + "\n")
+            return 1
+        if not res.get("ok"):
+            sys.stderr.write(str(res.get("message") or "close_window failed").rstrip() + "\n")
+            return 1
         return 0
 
     if args.exec_cmd is not None or args.read_specs:
-        return handle_detached(args, rex_session)
+        return handle_detached(args)
 
-    prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+    if is_answer_mode:
+        if not args.session_id:
+            ap.error("--session-id is required with --answer / --answer-json / --cancel")
+        prior = run_extract(args.host, args.session_id, 0)
+        if not prior.get("found"):
+            sys.stderr.write(f"[rex-pane] session not found on {args.host}: {args.session_id}\n")
+            return 1
+        session_file = str(prior.get("session_file") or "")
+        label = (args.name or "").strip() or str(prior.get("session_name") or "").strip() or f"pi:{args.session_id[:8]}"
+        blocked = prior.get("blocked")
+        answer_plan = None
+        target_tool_call_id = ""
+        if isinstance(blocked, dict) and blocked.get("tool") == "ask_user_question":
+            target_tool_call_id = str(blocked.get("tool_call_id") or "")
+            try:
+                answer_plan = build_answer_plan(args, blocked.get("questions") or [])
+            except Exception as exc:
+                ap.error(str(exc))
+
+        timeout_sec = args.timeout if args.timeout is not None else 3600
+        payload = {
+            "mode": "answer",
+            "host": args.host,
+            "rex_session": args.rex_session or "",
+            "close_window": args.close_window or "",
+            "window_id": args.window_id or "",
+            "block_id": args.block_id or "",
+            "pi_session_id": args.session_id,
+            "session_file": session_file,
+            "label": label,
+            "extractor": str(Path(__file__).resolve()),
+            "baseline_lines": 0,
+            "target_tool_call_id": target_tool_call_id,
+            "answer_plan": answer_plan,
+            "keep_open": args.keep_open,
+            "timeout_sec": timeout_sec,
+        }
+        try:
+            result = run_lua(args.host, payload)
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc).rstrip() + "\n")
+            return 1
+        return print_pi_result(result, label, args.json)
+
+    prompt = args.prompt if args.prompt is not None else (stdin_prompt if stdin_prompt is not None else sys.stdin.read())
     if not prompt or not prompt.strip():
-        ap.error("non-empty prompt required via stdin or --prompt (or pass --read / --exec)")
+        ap.error("non-empty prompt required via stdin or --prompt (or pass --read / --exec / --answer)")
 
+    cwd = args.cwd or default_cwd(args.host)
     timeout_sec = args.timeout if args.timeout is not None else 3600
     pi_session_id = args.session_id or str(uuid.uuid4())
     baseline_lines = 0
     session_file = ""
+    prior_name = ""
+    prior_blocked = None
     if args.session_id:
         prior = run_extract(args.host, pi_session_id, 0)
         if prior.get("found"):
             baseline_lines = int(prior.get("total_lines") or 0)
             session_file = str(prior.get("session_file") or "")
+            prior_name = str(prior.get("session_name") or "").strip()
+            prior_blocked = prior.get("blocked")
 
-    label = args.name or f"pi:{pi_session_id[:8]}"
+    explicit_name = (args.name or "").strip()
+    if explicit_name:
+        label = explicit_name
+        set_pi_name = True
+    elif prior_name:
+        label = prior_name
+        set_pi_name = True
+    elif session_file:
+        cwd_base = Path(cwd).name or args.host
+        label = f"{cwd_base}:{pi_session_id[:6]}"
+        set_pi_name = False
+    else:
+        ap.error("--name is required when starting a new interactive Pi pane (e.g. --name rl-refactor)")
+
     payload = {
         "mode": "pi",
         "host": args.host,
-        "cwd": args.cwd or default_cwd(args.host),
+        "rex_session": args.rex_session or "",
+        "close_window": args.close_window or "",
+        "cwd": cwd,
         "prompt": prompt,
         "pi_session_id": pi_session_id,
         "session_file": session_file,
         "label": label,
+        "set_pi_name": set_pi_name,
+        "prior_has_open_ask": bool(isinstance(prior_blocked, dict) and prior_blocked.get("tool") == "ask_user_question"),
         "extractor": str(Path(__file__).resolve()),
         "baseline_lines": baseline_lines,
         "model": args.model,
@@ -613,29 +865,12 @@ def main() -> int:
     }
 
     try:
-        result = run_lua(args.host, rex_session, payload)
+        result = run_lua(args.host, payload)
     except RuntimeError as exc:
         sys.stderr.write(str(exc).rstrip() + "\n")
         return 1
 
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        header = [
-            f"[rex-pane] host={result.get('host')} state={result.get('state')} session_id={result.get('pi_session_id')}",
-        ]
-        if result.get("kept_open"):
-            header.append(f"window_id={result.get('window_id')} block_id={result.get('block_id')}")
-        if result.get("message"):
-            header.append(f"message={result.get('message')}")
-        print(" | ".join(header))
-        print("---")
-        if result.get("reply"):
-            print(result["reply"])
-        elif result.get("screen"):
-            print(result["screen"])
-
-    return 0 if result.get("ok") else 1
+    return print_pi_result(result, label, args.json)
 
 
 if __name__ == "__main__":

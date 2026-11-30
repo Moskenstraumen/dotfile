@@ -20,7 +20,12 @@ Communicate, analyze, and report in a plain, restrained, peer-level tone. Apply 
 
 # Delegation
 
-- From `mac`, handle focused tasks directly in the active session, and delegate parallel, context-heavy, or isolated multi-step work to native subagents (with self-contained prompts, explicit read-only vs edit scope, non-overlapping file assignments, and all Git workflow and Change boundaries rules verbatim).
+- From `mac`, handle focused lookups, analysis, and small localized edits directly in the main session to keep the prompt cache warm and avoid subagent cold-start overhead; delegate parallel, noisy, or multi-step execution work to native subagents.
+- Route native subagents by task complexity (`Model` tier):
+  - `flash`: read-only codebase, log, and document sweeps; bulk trajectory or metric extraction; image/screenshot inspection; and routine environment or job-status checks.
+  - `pro`: well-scoped implementation, multi-file refactoring, isolated worktree edits, build/test verification loops, and deployment or cleanup execution once the main session has settled the design and boundaries.
+  - `inherit`: subtasks requiring deep mathematical, algorithmic, or distributed-systems reasoning, subtle root-cause diagnosis, or open-ended design judgment (or when a `pro` subagent fails on reasoning complexity).
+- Give every subagent a self-contained prompt (context, exact paths, read-only vs edit scope, and verification commands); for any subagent authorized to edit or run Git operations, assign non-overlapping files across concurrent workers and include all Git workflow and Change boundaries rules verbatim.
 - Access remote hosts (`ali`, `stepmind`) directly via `rex-pane --read` and `rex-pane --exec` (using your own client's `rex-pane` skill directory, not another client's) instead of remote `pi` panes, `ssh <host>` chains, or screen-polling; never nest `rex-pane` on a remote host or inside a `rex-pane` block (`REX_PANE_CHILD=1`).
 - Read targeted line slices (`rex-pane --read path:start-end`) rather than dumping full source files into the main context, and verify actual diffs and verification output (locally or via `rex-pane --exec` / `--read`) before claiming completion, not just subagent summaries.
 

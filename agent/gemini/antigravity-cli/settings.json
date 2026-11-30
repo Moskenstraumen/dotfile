@@ -1,5 +1,6 @@
 {
-  "model": "Gemini 4 Carbon (Medium)",
+  "model": "Gemini 4 Carbon (High)",
+  "queuedMessages": "send-immediately",
   "showFeedbackSurvey": false,
   "statusLine": {
     "type": "command",
@@ -13,6 +14,7 @@
   },
   "toolPermission": "always-proceed",
   "trustedWorkspaces": [
-    "/Users/moskenstraumen/Documents/Work/step"
+    "/Users/moskenstraumen/Documents/Work/step",
+    "/Users/moskenstraumen/.config"
   ]
 }

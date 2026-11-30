@@ -215,9 +215,13 @@ def inspect_pi(req):
 
     has_tool_call = False
     reply_parts = []
+    err_msg = ""
     if last_assistant:
-        if last_assistant.get("stopReason") == "toolUse":
+        stop_reason = str(last_assistant.get("stopReason") or "")
+        if stop_reason == "toolUse":
             has_tool_call = True
+        elif stop_reason in ("error", "aborted") or last_assistant.get("errorMessage"):
+            err_msg = str(last_assistant.get("errorMessage") or f"pi stopped with {stop_reason}")
         for item in (last_assistant.get("content") or []):
             if not isinstance(item, dict):
                 continue
@@ -240,6 +244,7 @@ def inspect_pi(req):
         "session_name": session_name,
         "total_lines": total,
         "settled": settled,
+        "error": err_msg,
         "active_bg": sorted(active_bg),
         "reply": "\n\n".join(reply_parts).strip(),
         "usage": usage_totals,
@@ -356,7 +361,11 @@ def inspect_agy(req):
     last_planner = None
     last_planner_idx = -1
     last_other_idx = -1
+    active_bg_tasks = set()
     usage_totals = {"input": 0, "cached": 0, "output": 0}
+
+    bg_start_re = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
+    bg_done_re = re.compile(r'Task id "([^"]+)" finished with result:|killed task "([^"]+)"')
 
     for i, obj in enumerate(tail):
         t = obj.get("type")
@@ -369,10 +378,15 @@ def inspect_agy(req):
                     usage_totals[dst_k] += int(obj[src_k])
         elif t in ("GENERIC", "SYSTEM_MESSAGE", "USER_INPUT"):
             last_other_idx = i
+            txt = str(obj.get("content") or "")
+            for m in bg_start_re.finditer(txt):
+                active_bg_tasks.add(m.group(1))
+            for m in bg_done_re.finditer(txt):
+                active_bg_tasks.discard(m.group(1) or m.group(2))
 
     planner_final = False
     reply_text = ""
-    if last_planner is not None:
+    if last_planner is not None and len(active_bg_tasks) == 0:
         tcalls = last_planner.get("tool_calls") or []
         if (
             last_planner.get("status") == "DONE"
@@ -388,17 +402,23 @@ def inspect_agy(req):
                     reply_text,
                 )
 
+    try:
+        quiet_sec = time.time() - os.path.getmtime(transcript_path)
+    except OSError:
+        quiet_sec = 0.0
+
     if isinstance(state_data, dict) and (not state_data.get("conversation_id") or state_data.get("conversation_id") == sid):
-        runtime_idle = (
-            state_data.get("agent_state") == "idle"
-            and int(state_data.get("task_count") or 0) == 0
-            and int(state_data.get("running_subagents") or 0) == 0
-        )
-    else:
-        try:
-            runtime_idle = (time.time() - os.path.getmtime(transcript_path)) >= 1.5
-        except OSError:
+        st_name = str(state_data.get("agent_state") or "")
+        bg_cnt = int(state_data.get("task_count") or 0)
+        sub_cnt = int(state_data.get("running_subagents") or 0)
+        if st_name == "idle" and bg_cnt == 0 and sub_cnt == 0:
+            runtime_idle = True
+        elif bg_cnt == 0 and sub_cnt == 0 and quiet_sec >= 1.2:
+            runtime_idle = True
+        else:
             runtime_idle = False
+    else:
+        runtime_idle = quiet_sec >= 1.2
 
     settled = bool(planner_final and runtime_idle)
     if settled and not keep_open and state_file:
@@ -1038,6 +1058,8 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                 session_file = str(info["session_file"])
 
             if info.get("settled"):
+                err_detail = str(info.get("error") or "").strip()
+                is_ok = (err_detail == "")
                 if not args.keep_open and wid and not snap.get("closed"):
                     try:
                         run_lua(args.host, {
@@ -1049,10 +1071,10 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                     except Exception:
                         pass
                 return print_session_result({
-                    "ok": True,
+                    "ok": is_ok,
                     "host": args.host,
                     "harness": harness,
-                    "state": "done",
+                    "state": "done" if is_ok else "error",
                     "label": label,
                     "session_id": session_id,
                     "session_file": info.get("session_file"),
@@ -1061,6 +1083,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                     "block_id": bid,
                     "job_id": job_id,
                     "kept_open": bool(args.keep_open),
+                    "message": err_detail or None,
                     "reply": info.get("reply") or "",
                     "usage": info.get("usage"),
                 }, args.json)

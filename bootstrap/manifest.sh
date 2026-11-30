@@ -49,9 +49,9 @@ MANIFEST_PI=(
 
 # Orchestrator-only skills linked on the macOS entry point, never on remote workers.
 MANIFEST_PI_LOCAL=(
-	"agent/skills/rex-pane/SKILL.md|$HOME/.pi/agent/skills/rex-pane/SKILL.md"
-	"agent/skills/rex-pane/scripts/rex-pane|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane"
-	"agent/skills/rex-pane/scripts/rex-pane.lua|$HOME/.pi/agent/skills/rex-pane/scripts/rex-pane.lua"
+	"agent/skills/rexian/SKILL.md|$HOME/.pi/agent/skills/rexian/SKILL.md"
+	"agent/skills/rexian/scripts/rexian|$HOME/.pi/agent/skills/rexian/scripts/rexian"
+	"agent/skills/rexian/scripts/rexian.lua|$HOME/.pi/agent/skills/rexian/scripts/rexian.lua"
 )
 
 # Declarative Gemini / Antigravity CLI leaves; credentials, conversations and runtime state stay local.
@@ -63,11 +63,14 @@ MANIFEST_GEMINI=(
 	"agent/gemini/antigravity-cli/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
 	"agent/gemini/antigravity-cli/title.sh|$HOME/.gemini/antigravity-cli/title.sh"
 	"agent/skills/rex/SKILL.md|$HOME/.gemini/config/skills/rex/SKILL.md"
-	"agent/skills/rex-pane/SKILL.md|$HOME/.gemini/config/skills/rex-pane/SKILL.md"
-	"agent/skills/rex-pane/scripts/rex-pane|$HOME/.gemini/config/skills/rex-pane/scripts/rex-pane"
-	"agent/skills/rex-pane/scripts/rex-pane.lua|$HOME/.gemini/config/skills/rex-pane/scripts/rex-pane.lua"
 	"agent/skills/worklog/SKILL.md|$HOME/.gemini/config/skills/worklog/SKILL.md"
 	"agent/skills/worklog/INDEX.md|$HOME/.gemini/config/skills/worklog/INDEX.md"
 	"agent/skills/worklog/scripts/plot_dynamics.py|$HOME/.gemini/config/skills/worklog/scripts/plot_dynamics.py"
 	"agent/skills/worklog/scripts/lint_worklog.py|$HOME/.gemini/config/skills/worklog/scripts/lint_worklog.py"
+)
+
+MANIFEST_GEMINI_LOCAL=(
+	"agent/skills/rexian/SKILL.md|$HOME/.gemini/config/skills/rexian/SKILL.md"
+	"agent/skills/rexian/scripts/rexian|$HOME/.gemini/config/skills/rexian/scripts/rexian"
+	"agent/skills/rexian/scripts/rexian.lua|$HOME/.gemini/config/skills/rexian/scripts/rexian.lua"
 )

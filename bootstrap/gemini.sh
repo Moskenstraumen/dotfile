@@ -39,6 +39,23 @@ preflight_manifest() {
 }
 
 preflight_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
+if [ "$(uname -s)" = Darwin ]; then
+	preflight_manifest ${MANIFEST_GEMINI_LOCAL[@]+"${MANIFEST_GEMINI_LOCAL[@]}"}
+fi
+
+persist_root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
+if [ "$(uname -s)" != Darwin ] && [ -n "$persist_root" ] && [ "$persist_root" != "$HOME" ] && [ -d "$persist_root/.pi" ]; then
+	mkdir -p "$persist_root/.gemini"
+	if [ ! -L "$GEMINI_ROOT" ]; then
+		if [ -e "$GEMINI_ROOT" ]; then
+			backup="${GEMINI_ROOT}.backup.$(date +%Y%m%d%H%M%S)"
+			mv "$GEMINI_ROOT" "$backup"
+			log "backed up $GEMINI_ROOT -> $backup"
+		fi
+		ln -s "$persist_root/.gemini" "$GEMINI_ROOT"
+		log "linked $GEMINI_ROOT -> $persist_root/.gemini"
+	fi
+fi
 
 ensure_real_directory() {
 	local dir="$1" backup
@@ -50,15 +67,23 @@ ensure_real_directory() {
 	mkdir -p "$dir"
 }
 
-ensure_real_directory "$GEMINI_ROOT"
+if [ ! -L "$GEMINI_ROOT" ] || [ ! -d "$GEMINI_ROOT" ]; then
+	ensure_real_directory "$GEMINI_ROOT"
+fi
 ensure_real_directory "$AGY_CLI_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rex"
-ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rex-pane/scripts"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
 
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
 apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
+rm -rf "$GEMINI_CONFIG_ROOT/skills/rex-pane"
+if [ "$(uname -s)" = Darwin ]; then
+	ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rexian/scripts"
+	apply_manifest ${MANIFEST_GEMINI_LOCAL[@]+"${MANIFEST_GEMINI_LOCAL[@]}"}
+else
+	rm -rf "$GEMINI_CONFIG_ROOT/skills/rexian"
+fi
 
 if ! have agy; then
 	warn 'agy CLI is unavailable; run setup.sh on macOS to install antigravity-cli'

@@ -179,6 +179,74 @@ if ! have pi; then
 fi
 bash "$DOTFILES_ROOT/bootstrap/pi.sh" || failed+=(pi-config)
 
+if ! have agy; then
+	install_agy() {
+		local agy_os agy_arch platform base="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+		local manifest url sha512 actual tmp bin_src
+
+		case "$os" in
+			darwin) agy_os="darwin" ;;
+			linux)
+				if [ -f /lib/libc.musl-x86_64.so.1 ] || [ -f /lib/libc.musl-aarch64.so.1 ] || ldd /bin/ls 2>&1 | grep -q musl; then
+					agy_os="linux_musl"
+				else
+					agy_os="linux"
+				fi
+				;;
+			*) return 1 ;;
+		esac
+		case "$arch" in
+			aarch64) agy_arch="arm64" ;;
+			x86_64)  agy_arch="amd64" ;;
+			*)       return 1 ;;
+		esac
+		if [ "$agy_os" = "linux_musl" ]; then
+			platform="linux_${agy_arch}_musl"
+		else
+			platform="${agy_os}_${agy_arch}"
+		fi
+
+		manifest="$(curl -fsSL "$base/manifests/$platform.json")" || return 1
+		url="$(printf '%s\n' "$manifest" | json_field url | head -n1)"
+		sha512="$(printf '%s\n' "$manifest" | json_field sha512 | head -n1)"
+		[ -n "$url" ] && [ -n "$sha512" ] || return 1
+
+		tmp="$(mktemp -d)" || return 1
+		if ! curl -fsSL "$url" -o "$tmp/payload"; then
+			rm -rf "$tmp"
+			return 1
+		fi
+		if [ "$os" = "darwin" ]; then
+			actual="$(shasum -a 512 "$tmp/payload" | cut -d' ' -f1 || true)"
+		else
+			actual="$(sha512sum "$tmp/payload" | cut -d' ' -f1 || true)"
+		fi
+		if [ "$actual" != "$sha512" ]; then
+			warn "agy checksum mismatch"
+			rm -rf "$tmp"
+			return 1
+		fi
+		case "$url" in
+			*.tar.gz*)
+				tar -xzf "$tmp/payload" -C "$tmp" antigravity || { rm -rf "$tmp"; return 1; }
+				bin_src="$tmp/antigravity"
+				;;
+			*)
+				bin_src="$tmp/payload"
+				;;
+		esac
+		install -m 0755 "$bin_src" "$INSTALL_DIR/agy"
+		rm -rf "$tmp"
+		hash -r 2>/dev/null || true
+		"$INSTALL_DIR/agy" install --dir "$INSTALL_DIR" --skip-aliases --skip-path >/dev/null 2>&1 || true
+		log "installed agy $(installed_version agy)"
+	}
+
+	log "installing Antigravity CLI (agy)"
+	install_agy || failed+=(agy)
+fi
+bash "$DOTFILES_ROOT/bootstrap/gemini.sh" || failed+=(gemini-config)
+
 # Pull plugins at the versions pinned in nvim/lazy-lock.json, so every box
 # runs exactly what the workstation does. Mason tools are left to :Mason.
 if have nvim; then

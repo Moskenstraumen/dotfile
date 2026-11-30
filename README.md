@@ -16,10 +16,10 @@ bash bootstrap/pi.sh        # re-link Pi config only
 bash bootstrap/gemini.sh    # re-link Gemini / Antigravity CLI config only
 ```
 
-Both profiles install Node (via `nvm`) and Pi when missing, link shell/editor/agent
-configuration, and install declared Pi packages on first use. Credentials,
-permission rules, installed packages, and host-specific skills stay local to
-each machine.
+Both profiles install Node (via `nvm`) and agent CLIs (`pi`, `agy`) when missing,
+link shell/editor/agent configuration, and install declared Pi packages on first
+use. Credentials, permission rules, installed packages, and host-specific skills
+stay local to each machine.
 
 ## Layout
 
@@ -54,7 +54,7 @@ agent/
     config/            mcp_config.json, skills.json
   skills/
     rex/               managed Rex CLI guide stub
-    rex-pane/          macOS-only cross-host interactive Pi delegation via Rex OSC 7501
+    rexian/            macOS-only cross-host agent delegation (agy, pi) and detached Rex slices/commands
     worklog/           Feishu research worklog rules, templates, INDEX.md, linter, and TB plotter
 ```
 
@@ -63,8 +63,9 @@ agent/
 - `agent/AGENTS.md` and shared skills under `agent/skills/` are linked into both
   `~/.pi/agent/` and `~/.gemini/config/`, so Antigravity (`agy`) and Pi share
   the same global instructions, `worklog` skill (`SKILL.md`, `INDEX.md`,
-  `scripts/lint_worklog.py`, `scripts/plot_dynamics.py`), and `rex-pane`
+  `scripts/lint_worklog.py`, `scripts/plot_dynamics.py`), and `rexian`
   delegation workflow.
-- Remote work (`ali`, `stepmind`) runs inside interactive Pi tabs opened on the
-  target host's Rex server via `agent/skills/rex-pane/scripts/rex-pane`, using
-  Pi's native `OSC 7501` status events rather than SSH wrapper chains.
+- Remote multi-step work (`ali`, `stepmind`) runs inside interactive `agy` or `pi`
+  tabs on the target host's Rex server via `agent/skills/rexian/scripts/rexian`
+  with automatic reconnect recovery across `mac` lid-close sleep, while fast
+  file slices (`--read`) and checks (`--exec`) run in detached Rex blocks.

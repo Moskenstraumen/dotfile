@@ -22,11 +22,11 @@
 !/skills/
 !/skills/rex/
 !/skills/rex/SKILL.md
-!/skills/rex-pane/
-!/skills/rex-pane/SKILL.md
-!/skills/rex-pane/scripts/
-!/skills/rex-pane/scripts/rex-pane
-!/skills/rex-pane/scripts/rex-pane.lua
+!/skills/rexian/
+!/skills/rexian/SKILL.md
+!/skills/rexian/scripts/
+!/skills/rexian/scripts/rexian
+!/skills/rexian/scripts/rexian.lua
 !/skills/worklog/
 !/skills/worklog/SKILL.md
 !/skills/worklog/INDEX.md

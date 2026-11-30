@@ -29,7 +29,13 @@ if [ "$#" -gt 0 ]; then
 	esac
 fi
 
-PI_ROOT="$HOME/.pi/agent"
+PI_HOME="$HOME/.pi"
+PI_ROOT="$PI_HOME/agent"
+persist_root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
+if [ "$(uname -s)" != Darwin ] && [ -n "$persist_root" ] && [ "$persist_root" != "$HOME" ] && [ -d "$persist_root/.pi" ] && [ ! -e "$PI_HOME" ] && [ ! -L "$PI_HOME" ]; then
+	ln -s "$persist_root/.pi" "$PI_HOME"
+	log "linked $PI_HOME -> $persist_root/.pi"
+fi
 
 preflight_manifest() {
 	local entry source
@@ -66,11 +72,12 @@ fi
 
 log "linking Pi config into $PI_ROOT"
 apply_manifest ${MANIFEST_PI[@]+"${MANIFEST_PI[@]}"}
+rm -rf "$PI_ROOT/skills/rex-pane"
 if [ "$(uname -s)" = Darwin ]; then
-	ensure_real_directory "$PI_ROOT/skills/rex-pane/scripts"
+	ensure_real_directory "$PI_ROOT/skills/rexian/scripts"
 	apply_manifest ${MANIFEST_PI_LOCAL[@]+"${MANIFEST_PI_LOCAL[@]}"}
 else
-	rm -rf "$PI_ROOT/skills/rex-pane"
+	rm -rf "$PI_ROOT/skills/rexian"
 fi
 
 if have pi && [ ! -d "$PI_ROOT/npm/node_modules" ]; then

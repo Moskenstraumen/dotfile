@@ -20,14 +20,11 @@ Communicate, analyze, and report in a plain, restrained, peer-level tone. Apply 
 
 # Delegation
 
-- From `mac`, handle focused lookups, analysis, and small localized edits directly in the main session to keep the prompt cache warm and avoid subagent cold-start overhead; delegate parallel, noisy, or multi-step execution work to native subagents.
-- Route native subagents by task complexity (`Model` tier):
-  - `flash`: read-only codebase, log, and document sweeps; bulk trajectory or metric extraction; image/screenshot inspection; and routine environment or job-status checks.
-  - `pro`: well-scoped implementation, multi-file refactoring, isolated worktree edits, build/test verification loops, and deployment or cleanup execution once the main session has settled the design and boundaries.
-  - `inherit`: subtasks requiring deep mathematical, algorithmic, or distributed-systems reasoning, subtle root-cause diagnosis, or open-ended design judgment (or when a `pro` subagent fails on reasoning complexity).
-- Give every subagent a self-contained prompt (context, exact paths, read-only vs edit scope, and verification commands); for any subagent authorized to edit or run Git operations, assign non-overlapping files across concurrent workers and include all Git workflow and Change boundaries rules verbatim.
-- Access remote hosts (`ali`, `stepmind`) directly via `rex-pane --read` and `rex-pane --exec` (using your own client's `rex-pane` skill directory, not another client's) instead of remote `pi` panes, `ssh <host>` chains, or screen-polling; never nest `rex-pane` on a remote host or inside a `rex-pane` block (`REX_PANE_CHILD=1`).
-- Read targeted line slices (`rex-pane --read path:start-end`) rather than dumping full source files into the main context, and verify actual diffs and verification output (locally or via `rex-pane --exec` / `--read`) before claiming completion, not just subagent summaries.
+- From `mac`, handle focused lookups, analysis, and small localized edits directly in the main session to keep the prompt cache warm and avoid cold-start overhead.
+- Dispatch remote (`ali`, `stepmind`) multi-step analysis, worktree edits, build/test verification loops, and long or lid-close-resilient jobs asynchronously in the background via interactive `rexian` (using your own client's `rexian` skill directory, not another client's), inheriting the target host's default model/effort or passing explicit `--model` / `--effort` when overriding; never nest `rexian` on a remote host or inside a `rexian` worker (`REXIAN_CHILD=1`).
+- Access remote hosts synchronously via `rexian --read` (`path:start-end`) and `rexian --exec` for fast zero-LLM file slices, status checks, and diff verification instead of `ssh <host>` chains, screen-polling, or dumping full source files into the main context.
+- For pure `mac`-local parallel or context-heavy subtasks, use native subagents when available (in clients with tiered `invoke_subagent` `Model` enums, route `flash` for read-only codebase/log sweeps, metric extraction, and image inspection; `pro` for well-scoped implementation, multi-file refactoring, and build/test verification loops; and `inherit` for deep mathematical/algorithmic/systems reasoning or open-ended design) or `--host mac` `rexian` otherwise.
+- Give every delegated worker (subagent or `rexian` session) a self-contained prompt (context, exact paths, read-only vs edit scope, and verification commands); for any worker authorized to edit or run Git operations, assign non-overlapping files across concurrent workers, include all Git workflow and Change boundaries rules verbatim, and verify actual diffs and verification output before claiming completion, not just worker summaries.
 
 # Git workflow
 
@@ -46,5 +43,5 @@ Communicate, analyze, and report in a plain, restrained, peer-level tone. Apply 
 # Research records
 
 - Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record or its index.
-- Inside a subagent or `rex-pane` block (`REX_PANE_CHILD=1`), Feishu documents and the worklog index are read-only; return findings to the main agent to write.
+- Inside a subagent or `rexian` worker (`REXIAN_CHILD=1`), Feishu documents and the worklog index are read-only; return findings to the main agent to write.
 - Never write experiment reports or report drafts to disk on any local or remote host.

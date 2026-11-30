@@ -15,6 +15,10 @@
   "toolPermission": "always-proceed",
   "trustedWorkspaces": [
     "/Users/moskenstraumen/Documents/Work/step",
-    "/Users/moskenstraumen/.config"
+    "/Users/moskenstraumen/.config",
+    "/mnt/cpfs/xuyucheng-fileset",
+    "/mnt/cpfs/cache/xuyucheng",
+    "/mnt/data/xuyucheng",
+    "/data/projects"
   ]
 }

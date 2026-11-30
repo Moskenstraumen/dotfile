@@ -179,6 +179,10 @@ if ! have pi; then
 fi
 bash "$DOTFILES_ROOT/bootstrap/pi.sh" || failed+=(pi-config)
 
+# Run gemini.sh before checking `have agy` so persistent $persist_root/.gemini/bin/agy
+# is relinked into $INSTALL_DIR first when /root was wiped across container restarts.
+bash "$DOTFILES_ROOT/bootstrap/gemini.sh" || true
+
 if ! have agy; then
 	install_agy() {
 		local agy_os agy_arch platform base="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
@@ -235,7 +239,14 @@ if ! have agy; then
 				bin_src="$tmp/payload"
 				;;
 		esac
-		install -m 0755 "$bin_src" "$INSTALL_DIR/agy"
+		persist_root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
+		if [ "$os" != darwin ] && [ -n "$persist_root" ] && [ "$persist_root" != "$HOME" ] && [ -d "$persist_root/.pi" ]; then
+			mkdir -p "$persist_root/.gemini/bin" "$INSTALL_DIR"
+			install -m 0755 "$bin_src" "$persist_root/.gemini/bin/agy"
+			ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"
+		else
+			install -m 0755 "$bin_src" "$INSTALL_DIR/agy"
+		fi
 		rm -rf "$tmp"
 		hash -r 2>/dev/null || true
 		"$INSTALL_DIR/agy" install --dir "$INSTALL_DIR" --skip-aliases --skip-path >/dev/null 2>&1 || true

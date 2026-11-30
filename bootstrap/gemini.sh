@@ -55,6 +55,10 @@ if [ "$(uname -s)" != Darwin ] && [ -n "$persist_root" ] && [ "$persist_root" !=
 		ln -s "$persist_root/.gemini" "$GEMINI_ROOT"
 		log "linked $GEMINI_ROOT -> $persist_root/.gemini"
 	fi
+	if [ -x "$persist_root/.gemini/bin/agy" ]; then
+		mkdir -p "$INSTALL_DIR"
+		ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"
+	fi
 fi
 
 ensure_real_directory() {

@@ -609,11 +609,17 @@ def build_worker_command(
         'export PATH="$HOME/.local/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:$PATH" '
         'REXIAN_CHILD=1 REXIAN_JOB_ID="$2" REXIAN_STATE_FILE="$3" '
         'REXIAN_TTY="$(tty 2>/dev/null || true)"; '
+        "zmodload zsh/net/tcp 2>/dev/null && ztcp 127.0.0.1 7890 2>/dev/null && { "
+        'ztcp -c "$REPLY"; '
+        "export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 "
+        "HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 "
+        "all_proxy=socks5h://127.0.0.1:7890 ALL_PROXY=socks5h://127.0.0.1:7890; "
+        "} || true; "
     )
     if harness == "agy":
         shell_boot = (
             clean_env
-            + "export AGY_CLI_DISABLE_AUTO_UPDATE=true; "
+            + "export AGY_CLI_DISABLE_AUTO_UPDATE=true GODEBUG=http2client=0; "
             + 'cd -- "$1" && shift 3 && exec agy "$@"'
         )
         cmd = ["zsh", "-lc", shell_boot, "rexian-agy", cwd, job_id, state_file, "--dangerously-skip-permissions"]

@@ -20,10 +20,9 @@ Communicate, analyze, and report in a plain, restrained, peer-level tone. Apply 
 
 # Delegation
 
-- From the `mac` main session only, handle lightweight local tasks directly; route remote reasoning/edits (`ali`, `stepmind`) or heavy local work to interactive `rex-pane` sessions (using your own `rex-pane` skill directory, not another client's), and use `rex-pane --read` / `--exec` for fast zero-LLM file slices and read-only checks instead of `ssh <host>` chains or screen-polling.
-- Launch interactive `rex-pane` tasks asynchronously in the background so independent panes run in parallel; never nest `rex-pane` on a remote host or inside a delegated pane (`REX_PANE_CHILD=1`).
-- Keep code reading, editing, and testing inside the target-host `--session-id` rather than asking a pane to print full source files verbatim; give self-contained prompts (read-only vs edit scope, context, verification), and give concurrent editors non-overlapping files plus all Change boundaries rules verbatim.
-- Verify actual diffs and verification output (via `rex-pane --exec` / `--read` when needed) before claiming completion, not just delegated summaries.
+- From `mac`, handle focused tasks directly in the active session, and delegate parallel, context-heavy, or isolated multi-step work to native subagents (with self-contained prompts, explicit read-only vs edit scope, non-overlapping file assignments, and all Git workflow and Change boundaries rules verbatim).
+- Access remote hosts (`ali`, `stepmind`) directly via `rex-pane --read` and `rex-pane --exec` (using your own client's `rex-pane` skill directory, not another client's) instead of remote `pi` panes, `ssh <host>` chains, or screen-polling; never nest `rex-pane` on a remote host or inside a `rex-pane` block (`REX_PANE_CHILD=1`).
+- Read targeted line slices (`rex-pane --read path:start-end`) rather than dumping full source files into the main context, and verify actual diffs and verification output (locally or via `rex-pane --exec` / `--read`) before claiming completion, not just subagent summaries.
 
 # Git workflow
 
@@ -42,5 +41,5 @@ Communicate, analyze, and report in a plain, restrained, peer-level tone. Apply 
 # Research records
 
 - Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record or its index.
-- Inside a delegated `rex-pane` session (`REX_PANE_CHILD=1`), Feishu documents and the worklog index are read-only; return findings to the main agent to write.
+- Inside a subagent or `rex-pane` block (`REX_PANE_CHILD=1`), Feishu documents and the worklog index are read-only; return findings to the main agent to write.
 - Never write experiment reports or report drafts to disk on any local or remote host.

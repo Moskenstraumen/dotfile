@@ -1,7 +1,7 @@
 {
-  "defaultProvider": "modelproxy",
-  "defaultModel": "gpt-6.1-sol-coding",
-  "defaultThinkingLevel": "high",
+  "defaultProvider": "gw",
+  "defaultModel": "claude-opus-5-5",
+  "defaultThinkingLevel": "medium",
   "doubleEscapeAction": "tree",
   "treeFilterMode": "user-only",
   "branchSummary": {

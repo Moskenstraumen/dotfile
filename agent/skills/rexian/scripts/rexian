@@ -579,8 +579,26 @@ elif action == "inspect":
 PROBE_SOURCE = textwrap.dedent(HOST_PROBE_PY).strip()
 
 
+DEFAULT_REMOTE_AGY_MODEL = "gemini-4-neon"
+DEFAULT_REMOTE_AGY_EFFORT = "high"
+
+
+def is_remote_host(host: str) -> bool:
+    return (host or "").strip().lower() not in ("mac", "local", "")
+
+
 def rex_prefix(host: str) -> list[str]:
-    return ["rex"] if host in ("mac", "local", "") else ["rex", "-S", host]
+    return ["rex"] if not is_remote_host(host) else ["rex", "-S", host]
+
+
+def resolve_model_effort(host: str, harness: str, model: str, effort: str) -> tuple[str, str]:
+    resolved_model = (model or "").strip()
+    resolved_effort = (effort or "").strip()
+    if harness == "agy" and is_remote_host(host) and not resolved_model:
+        resolved_model = DEFAULT_REMOTE_AGY_MODEL
+        if not resolved_effort:
+            resolved_effort = DEFAULT_REMOTE_AGY_EFFORT
+    return resolved_model, resolved_effort
 
 
 def default_cwd(host: str) -> str:
@@ -869,7 +887,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
     harness = resolve_harness(args.harness)
     cwd = args.cwd or default_cwd(args.host)
     timeout_sec = 14400 if args.timeout is None else args.timeout
-    effort = (args.effort or args.thinking or "").strip()
+    model, effort = resolve_model_effort(args.host, harness, args.model, args.effort or args.thinking)
 
     is_reattach = bool(args.attach_block)
     if is_reattach:
@@ -950,7 +968,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
             session_file=session_file,
             label=label,
             set_name=set_name,
-            model=args.model,
+            model=model,
             effort=effort,
         )
 
@@ -1169,8 +1187,16 @@ def main() -> int:
     ap.add_argument("--prompt", help="Task prompt for interactive delegation (otherwise read from stdin)")
     ap.add_argument("--harness", default="auto", help="Target interactive CLI harness: auto, agy, or pi (default: auto)")
     ap.add_argument("--session-id", help="Existing agy conversation ID or pi session ID to resume")
-    ap.add_argument("--model", default="", help="Optional model ID override passed through to the target harness")
-    ap.add_argument("--effort", default="", help="Optional reasoning effort override (--effort for agy, --thinking for pi)")
+    ap.add_argument(
+        "--model",
+        default="",
+        help="Optional model ID override passed through to the target harness (remote agy defaults to gemini-4-neon)",
+    )
+    ap.add_argument(
+        "--effort",
+        default="",
+        help="Optional reasoning effort override (--effort for agy, --thinking for pi; remote agy defaults to high with default model)",
+    )
     ap.add_argument("--thinking", default="", help=argparse.SUPPRESS)
     ap.add_argument("--rex-session", help="Specific Rex session ID or label on target host")
     ap.add_argument("--keep-open", action="store_true", help="Keep Rex tab open after completion")

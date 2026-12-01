@@ -32,7 +32,7 @@ Launch asynchronously so the main session stays responsive, parallel workers run
 Pass a descriptive `--name` for new sessions (resumed `--session-id` calls inherit the existing name if `--name` is omitted) and pass the self-contained prompt over stdin:
 
 ```bash
-# New remote session (inherits caller harness by default: agy -> agy, pi -> pi)
+# New remote session (inherits caller harness by default: agy -> agy, pi -> pi; remote agy defaults to gemini-4-neon with --effort high)
 <skill-dir>/scripts/rexian \
   --host ali \
   --cwd /mnt/cpfs/xuyucheng-fileset/projects/steptron \
@@ -76,8 +76,8 @@ Run short reads and checks synchronously (`WaitMsBeforeAsync: 5000`–`10000` in
 - `--name <label>`: Rex tab label (required for new interactive sessions; optional label for `--read`/`--exec`).
 - `--harness <auto|agy|pi>`: target interactive CLI harness (`auto` matches the calling client; pass `agy` or `pi` explicitly for cross-harness dispatch).
 - `--session-id <id>`: resume an existing `agy` conversation ID or `pi` session ID on `--host`.
-- `--model <id>`: optional model override passed through to the target harness (`--model`).
-- `--effort <level>`: optional reasoning effort override (`--effort` for `agy`, `--thinking` for `pi`).
+- `--model <id>`: optional model override passed through to the target harness (`--model`). For remote `agy` sessions (`--host` other than `mac`/`local`), defaults to `gemini-4-neon` (combined with `--effort high` when `--effort` is also omitted); `pi` and `--host mac` inherit host defaults unless specified.
+- `--effort <level>`: optional reasoning effort override (`--effort` for `agy`, `--thinking` for `pi`). For remote `agy` sessions with no explicit `--model`, applies to `gemini-4-neon` (default: `high`).
 - `--keep-open`: leave the remote Rex tab open after completion.
 - `--close-window <window_id>`: close a kept-open Rex window on `--host`.
 - `--attach-window <window_id>` / `--attach-block <block_id>` / `--job-id <uuid>`: re-attach and collect an already-running `rexian` window after a client restart.

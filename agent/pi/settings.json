@@ -30,8 +30,7 @@
     "npm:pi-starline",
     "npm:pi-background"
   ],
-  "lastChangelogVersion": "1.4.0",
-  "showCacheMissNotices": false,
+  "lastChangelogVersion": "1.7.0",
   "cacheWarming": "idle",
   "enableSkillCommands": false,
   "markdown": {
@@ -54,5 +53,16 @@
       "find": "syntaxOperator",
       "ls": "syntaxOperator"
     }
+  },
+  "notices": {
+    "cacheMisses": false,
+    "cacheWarming": false,
+    "compactionCosts": false,
+    "reasoningDrops": false
+  },
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0",
+    "{\"source\":\"npm:@gotgenes/pi-permission-system\",\"scope\":\"user\"}": "46.1.0",
+    "{\"source\":\"npm:pi-tidy\",\"scope\":\"user\"}": "0.13.1"
   }
 }

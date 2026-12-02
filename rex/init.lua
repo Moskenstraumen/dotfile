@@ -8,6 +8,9 @@ local TRANSIENT_LABELS = {
   ["rexian-det"] = true,
   ["rexian-exec"] = true,
   ["rexian-base"] = true,
+  ["rex-exec"] = true,
+  ["rex-read"] = true,
+  ["rex-probe"] = true,
 }
 
 local function local_host_label()
@@ -45,18 +48,25 @@ local function find_root_record(ps)
   return nil
 end
 
-local function root_osc_state(srv, sid, bid)
+local function block_status(srv, sid, bid)
   local ok, ps, err = pcall(srv.block.call, TERMINAL, "program_status", {
     session_id = sid,
     block_id = bid,
   })
-  if not ok or err ~= nil or type(ps) ~= "table" then
-    return "detached"
+  if ok and err == nil and type(ps) == "table" then
+    local rec = find_root_record(ps)
+    local state = rec and rec.state
+    if type(state) == "string" and state ~= "" then
+      return state
+    end
   end
-  local rec = find_root_record(ps)
-  local state = rec and rec.state
-  if type(state) == "string" and state ~= "" then
-    return state
+  local pok, proc, perr = pcall(srv.block.call, TERMINAL, "process", {
+    session_id = sid,
+    block_id = bid,
+  })
+  if pok and perr == nil and type(proc) == "table" and proc.last_exit ~= nil then
+    local code = type(proc.last_exit) == "table" and proc.last_exit.exit_code or 0
+    return "exited(" .. tostring(code or 0) .. ")"
   end
   return "detached"
 end
@@ -115,7 +125,7 @@ local function collect_detached_items()
                 local bid = b.block_id
                 local title = (label ~= "") and label or bid
                 local cwd = block_pwd(target.srv, sid, bid)
-                local state = root_osc_state(target.srv, sid, bid)
+                local state = block_status(target.srv, sid, bid)
                 local subtitle = target.label .. " / " .. session_name
                 if cwd ~= "" then
                   subtitle = subtitle .. " | " .. cwd

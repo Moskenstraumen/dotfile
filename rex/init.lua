@@ -13,12 +13,67 @@ local TRANSIENT_LABELS = {
   ["rex-probe"] = true,
 }
 
+local RETURN_TARGETS = {}
+
 local function local_host_label()
   local home = os.getenv("HOME") or ""
   if home:sub(1, 7) == "/Users/" then
     return "mac"
   end
   return "local"
+end
+
+local function is_local_server_name(name)
+  return name == nil or name == "" or name == local_host_label() or name == "local"
+end
+
+local function return_target_key(client_id, block_id)
+  local cid = (type(client_id) == "string" and client_id ~= "") and client_id or "default"
+  return cid .. "\t" .. tostring(block_id)
+end
+
+-- Resolve a server helper table for `name`.
+-- When `ctx_server` is non-empty (action invoked while Rex.app is viewing a remote host),
+-- bare `rex` routes to `ctx_server` rather than the home server, and `rex.server` only
+-- resolves remote hosts listed in the action's `servers` list (never the home server).
+local function resolve_server_by_name(name, ctx_server)
+  local active_remote = (type(ctx_server) == "string" and ctx_server ~= "") and ctx_server or nil
+  if is_local_server_name(name) then
+    if active_remote ~= nil then
+      return nil, true
+    end
+    return rex, true
+  end
+  if type(rex.server) == "function" then
+    local ok, srv = pcall(rex.server, name)
+    if ok and srv ~= nil then
+      return srv, false
+    end
+  end
+  if active_remote == name then
+    return rex, false
+  end
+  return nil, false
+end
+
+local function find_block_window(srv, sid, bid)
+  if srv == nil or type(sid) ~= "string" or sid == "" or type(bid) ~= "string" or bid == "" then
+    return nil
+  end
+  pcall(srv.call, "session.attach", { session_id = sid })
+  local ok, blks, err = pcall(srv.call, "session.list_blocks", { session_id = sid })
+  if not ok or err ~= nil or type(blks) ~= "table" then
+    return nil
+  end
+  for _, b in ipairs(blks.blocks or {}) do
+    if b.block_id == bid then
+      if type(b.window_id) == "string" and b.window_id ~= "" then
+        return b.window_id
+      end
+      return nil
+    end
+  end
+  return nil
 end
 
 local function clean_pwd(raw_pwd)
@@ -87,24 +142,39 @@ local function block_pwd(srv, sid, bid)
   return clean_pwd(res.pwd)
 end
 
-local function collect_detached_items()
-  local targets = {
-    { label = local_host_label(), srv = rex, is_local = true },
-  }
+local function collect_detached_items(ctx)
+  local active_remote = (ctx and type(ctx.server) == "string" and ctx.server ~= "") and ctx.server or nil
+  local targets = {}
+  local seen_hosts = {}
+  if active_remote == nil then
+    local local_label = local_host_label()
+    targets[#targets + 1] = { label = local_label, srv = rex, is_local = true }
+    seen_hosts[local_label] = true
+  end
   if type(rex.servers) == "function" and type(rex.server) == "function" then
     local ok_list, names = pcall(rex.servers)
     if ok_list and type(names) == "table" then
       for _, host in ipairs(names) do
-        local ok_srv, remote_srv = pcall(rex.server, host)
-        if ok_srv and remote_srv ~= nil then
-          targets[#targets + 1] = {
-            label = host,
-            srv = remote_srv,
-            is_local = false,
-          }
+        if not seen_hosts[host] then
+          local ok_srv, remote_srv = pcall(rex.server, host)
+          if ok_srv and remote_srv ~= nil then
+            targets[#targets + 1] = {
+              label = host,
+              srv = remote_srv,
+              is_local = false,
+            }
+            seen_hosts[host] = true
+          end
         end
       end
     end
+  end
+  if active_remote ~= nil and not seen_hosts[active_remote] then
+    targets[#targets + 1] = {
+      label = active_remote,
+      srv = rex,
+      is_local = false,
+    }
   end
 
   local items = {}
@@ -191,8 +261,14 @@ local function promote_on_server(srv, sid, bid, win_label)
   end
 
   if type(target.window_id) == "string" and target.window_id ~= "" then
-    srv.call("session.focus_window", { session_id = sid, window_id = target.window_id })
-    srv.call("session.focus_block", { session_id = sid, block_id = bid })
+    local _, fwerr = srv.call("session.focus_window", { session_id = sid, window_id = target.window_id })
+    if fwerr ~= nil then
+      return nil, "session.focus_window failed: " .. tostring(fwerr)
+    end
+    local _, fberr = srv.call("session.focus_block", { session_id = sid, block_id = bid })
+    if fberr ~= nil then
+      return nil, "session.focus_block failed: " .. tostring(fberr)
+    end
     return target.window_id, nil
   end
 
@@ -238,8 +314,14 @@ local function promote_on_server(srv, sid, bid, win_label)
   end
 
   pcall(srv.call, "block.close", { session_id = sid, block_id = placeholder_bid })
-  srv.call("session.focus_window", { session_id = sid, window_id = carrier_wid })
-  srv.call("session.focus_block", { session_id = sid, block_id = bid })
+  local _, fwerr = srv.call("session.focus_window", { session_id = sid, window_id = carrier_wid })
+  if fwerr ~= nil then
+    return nil, "session.focus_window failed: " .. tostring(fwerr)
+  end
+  local _, fberr = srv.call("session.focus_block", { session_id = sid, block_id = bid })
+  if fberr ~= nil then
+    return nil, "session.focus_block failed: " .. tostring(fberr)
+  end
   return carrier_wid, nil
 end
 
@@ -268,7 +350,7 @@ rex.action{
   category = "Rexian",
   keywords = "rexian detached worker block pane open show promote host",
   run = function(ctx, args)
-    local items, entries = collect_detached_items()
+    local items, entries = collect_detached_items(ctx)
     if #items == 0 then
       rex.ui.pick{
         title = "Detached Rexian Workers",
@@ -299,12 +381,35 @@ rex.action{
       return nil
     end
 
+    local return_key = nil
+    local prev_return_target = nil
+    if ctx
+      and type(ctx.session_id) == "string" and ctx.session_id ~= ""
+      and type(ctx.block_id) == "string" and ctx.block_id ~= ""
+      and ctx.block_id ~= entry.block_id
+    then
+      local origin_server = (type(ctx.server) == "string" and ctx.server ~= "") and ctx.server or nil
+      local origin_srv = resolve_server_by_name(origin_server, ctx.server)
+      local origin_wid = find_block_window(origin_srv, ctx.session_id, ctx.block_id)
+      return_key = return_target_key(ctx.client_id, entry.block_id)
+      prev_return_target = RETURN_TARGETS[return_key]
+      RETURN_TARGETS[return_key] = {
+        server = origin_server,
+        session_id = ctx.session_id,
+        window_id = origin_wid,
+        block_id = ctx.block_id,
+      }
+    end
+
     local wid, perr = promote_on_server(entry.srv, entry.session_id, entry.block_id, entry.label)
     if perr ~= nil or not wid then
+      if return_key ~= nil then
+        RETURN_TARGETS[return_key] = prev_return_target
+      end
       error(tostring(perr or "failed to open detached block"), 0)
     end
 
-    if entry.is_local and ctx and ctx.client_id then
+    if ctx and ctx.client_id then
       pcall(rex.client.queue, "session.select", {
         session_id = entry.session_id,
         window_id = wid,
@@ -332,11 +437,82 @@ rex.action{
     if not sid or not bid then
       error("no focused pane to detach", 0)
     end
-    pcall(rex.call, "session.attach", { session_id = sid })
-    local _, err = rex.call("session.detach_block", { session_id = sid, block_id = bid })
+
+    local ctx_server = ctx and ctx.server
+    local curr_server = (args and args.server) or ctx_server
+    local curr_srv = resolve_server_by_name(curr_server, ctx_server)
+    if not curr_srv then
+      error("server not reachable: " .. tostring(curr_server), 0)
+    end
+
+    pcall(curr_srv.call, "session.attach", { session_id = sid })
+    local _, err = curr_srv.call("session.detach_block", { session_id = sid, block_id = bid })
     if err ~= nil then
       error(tostring(err), 0)
     end
-    return { detached = true, session_id = sid, block_id = bid }
+
+    local key = return_target_key(ctx and ctx.client_id, bid)
+    local orig = RETURN_TARGETS[key]
+    RETURN_TARGETS[key] = nil
+
+    local restored = false
+    local returned_to = nil
+    if type(orig) == "table" and type(orig.session_id) == "string" and orig.session_id ~= "" then
+      local orig_srv, orig_is_local = resolve_server_by_name(orig.server, ctx_server)
+      if orig_srv ~= nil then
+        local orig_wid = find_block_window(orig_srv, orig.session_id, orig.block_id)
+        if orig_wid ~= nil then
+          local _, fberr = orig_srv.call("session.focus_block", {
+            session_id = orig.session_id,
+            block_id = orig.block_id,
+          })
+          if fberr == nil then
+            if ctx and ctx.client_id then
+              pcall(rex.client.queue, "session.select", {
+                session_id = orig.session_id,
+                window_id = orig_wid,
+              })
+            end
+            restored = true
+            returned_to = {
+              host = orig.server or local_host_label(),
+              session_id = orig.session_id,
+              window_id = orig_wid,
+              block_id = orig.block_id,
+            }
+          end
+        end
+      elseif orig_is_local and ctx and ctx.client_id then
+        local sel_args = { session_id = orig.session_id }
+        if type(orig.window_id) == "string" and orig.window_id ~= "" then
+          sel_args.window_id = orig.window_id
+        end
+        if pcall(rex.client.queue, "session.select", sel_args) then
+          restored = true
+          returned_to = {
+            host = local_host_label(),
+            session_id = orig.session_id,
+            window_id = orig.window_id,
+            block_id = orig.block_id,
+          }
+        end
+      end
+    end
+
+    if not restored then
+      if ctx and ctx.client_id then
+        pcall(rex.client.queue, "client.navigate.back", {})
+      else
+        pcall(curr_srv.call, "focus_history.reverse", {})
+      end
+    end
+
+    return {
+      detached = true,
+      host = (type(curr_server) == "string" and curr_server ~= "") and curr_server or local_host_label(),
+      session_id = sid,
+      block_id = bid,
+      returned_to = returned_to,
+    }
   end,
 }

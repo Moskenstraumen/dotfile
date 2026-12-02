@@ -1,5 +1,5 @@
 {
-  "block-native-subagent": {
+  "block-subagent": {
     "enabled": true,
     "PreToolUse": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.gemini/config/block-native-subagent.py",
+            "command": "python3 ~/.gemini/config/block-subagent.py",
             "timeout": 10
           }
         ]

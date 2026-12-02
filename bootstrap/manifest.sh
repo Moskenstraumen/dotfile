@@ -20,6 +20,7 @@ MANIFEST_LOCAL=(
 	"sketchybar|$HOME/.config/sketchybar"
 	"nvim|$HOME/.config/nvim"
 	"karabiner/karabiner.json|$HOME/.config/karabiner/karabiner.json"
+	"rex/init.lua|$HOME/.config/rex/init.lua"
 )
 
 MANIFEST_REMOTE=(
@@ -29,6 +30,7 @@ MANIFEST_REMOTE=(
 	"zsh/alias.common.zsh|$HOME/.config/zsh/alias.common.zsh"
 	"zsh/alias.remote.zsh|$HOME/.config/zsh/alias.remote.zsh"
 	"nvim|$HOME/.config/nvim"
+	"rex/init.lua|$HOME/.config/rex/init.lua"
 )
 
 # Declarative leaves only; credentials, installed packages and runtime state stay local.

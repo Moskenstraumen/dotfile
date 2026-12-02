@@ -477,9 +477,7 @@ if mode == "wait" then
         message = "target Rex block was closed before completion",
       }, false)
     end
-    if wid == "" and type(blk.window_id) == "string" and blk.window_id ~= "" then
-      wid = blk.window_id
-    end
+    wid = (type(blk.window_id) == "string" and blk.window_id ~= "") and blk.window_id or ""
 
     local proc = term_call("process", { block_id = bid })
     local exited = (proc and proc.last_exit ~= nil)

@@ -14,6 +14,8 @@ local TRANSIENT_LABELS = {
 }
 
 local RETURN_TARGETS = {}
+local CLIENT_LABELS = {}
+local LOCAL_REX_BIN = nil
 
 local function local_host_label()
   local home = os.getenv("HOME") or ""
@@ -27,9 +29,256 @@ local function is_local_server_name(name)
   return name == nil or name == "" or name == local_host_label() or name == "local"
 end
 
-local function return_target_key(client_id, block_id)
-  local cid = (type(client_id) == "string" and client_id ~= "") and client_id or "default"
-  return cid .. "\t" .. tostring(block_id)
+local function return_target_key(client_label, block_id)
+  local label = (type(client_label) == "string" and client_label ~= "") and client_label or "default"
+  return label .. "\t" .. tostring(block_id)
+end
+
+local function find_local_rex_bin()
+  if type(LOCAL_REX_BIN) == "string" and LOCAL_REX_BIN ~= "" then
+    return LOCAL_REX_BIN
+  end
+  local home = os.getenv("HOME") or ""
+  local candidates = {}
+  if home ~= "" then
+    candidates[#candidates + 1] = home .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+  end
+  candidates[#candidates + 1] = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+  candidates[#candidates + 1] = "/opt/homebrew/bin/rex"
+  candidates[#candidates + 1] = "/usr/local/bin/rex"
+  if home ~= "" then
+    candidates[#candidates + 1] = home .. "/.local/bin/rex"
+  end
+  for _, path in ipairs(candidates) do
+    local f = io.open(path, "r")
+    if f ~= nil then
+      f:close()
+      LOCAL_REX_BIN = path
+      return path
+    end
+  end
+  return "rex"
+end
+
+local function local_rex_api_call(method, params)
+  if type(rex.exec) ~= "table" or type(rex.json) ~= "table" then
+    return nil, "rex.exec unavailable"
+  end
+  local bin = find_local_rex_bin()
+  local ok_enc, payload = pcall(rex.json.encode, params or {})
+  if not ok_enc or type(payload) ~= "string" then
+    return nil, "failed to encode params"
+  end
+  local ok, res = pcall(rex.exec, { bin, "--autostart=false", "api", "call", method, payload })
+  if not ok or type(res) ~= "table" or not res.ok then
+    local err_msg = (type(res) == "table" and res.stderr) or tostring(res)
+    return nil, err_msg
+  end
+  if type(res.stdout) ~= "string" or res.stdout == "" then
+    return {}, nil
+  end
+  local ok_dec, decoded = pcall(rex.json.decode, res.stdout)
+  if not ok_dec or type(decoded) ~= "table" then
+    return nil, "failed to decode response"
+  end
+  return decoded, nil
+end
+
+local function is_connected_app_client(c)
+  if type(c) ~= "table" or type(c.client_id) ~= "string" or c.client_id == "" then
+    return false
+  end
+  local state = c.connection_state
+  if state ~= nil and state ~= "connected" then
+    return false
+  end
+  return type(c.info) == "table" and c.info.kind == "app"
+end
+
+local function pick_app_client_id(clients, preferred_label, preferred_client_id)
+  if type(clients) ~= "table" then
+    return nil
+  end
+  local app_clients = {}
+  local label_match = nil
+  for _, c in ipairs(clients) do
+    if is_connected_app_client(c) then
+      app_clients[#app_clients + 1] = c
+      if type(preferred_client_id) == "string" and preferred_client_id ~= "" and c.client_id == preferred_client_id then
+        return c.client_id
+      end
+      if type(preferred_label) == "string" and preferred_label ~= "" and c.info.label == preferred_label then
+        label_match = c.client_id
+      end
+    end
+  end
+  if label_match ~= nil then
+    return label_match
+  end
+  if #app_clients == 1 then
+    return app_clients[1].client_id
+  end
+  return nil
+end
+
+local function find_app_client_id(srv, preferred_label, preferred_client_id)
+  if srv == nil then
+    return nil
+  end
+  local ok, res, err = pcall(srv.call, "client.list", { kinds = { "app" } })
+  if not ok or err ~= nil or type(res) ~= "table" then
+    ok, res, err = pcall(srv.call, "client.list", {})
+  end
+  if not ok or err ~= nil or type(res) ~= "table" then
+    return nil
+  end
+  return pick_app_client_id(res.clients, preferred_label, preferred_client_id)
+end
+
+local function find_label_for_client_id(clients, cid)
+  if type(clients) ~= "table" or type(cid) ~= "string" or cid == "" then
+    return nil
+  end
+  for _, c in ipairs(clients) do
+    if type(c) == "table" and c.client_id == cid then
+      if type(c.info) == "table" and type(c.info.label) == "string" and c.info.label ~= "" then
+        return c.info.label
+      end
+      return nil
+    end
+  end
+  return nil
+end
+
+local function resolve_caller_app_label(ctx)
+  local cid = ctx and ctx.client_id
+  if type(cid) ~= "string" or cid == "" then
+    return nil
+  end
+  local ok, res, err = pcall(rex.call, "client.list", {})
+  if ok and err == nil and type(res) == "table" then
+    local label = find_label_for_client_id(res.clients, cid)
+    if label ~= nil then
+      CLIENT_LABELS[cid] = label
+      return label
+    end
+  end
+  if CLIENT_LABELS[cid] ~= nil then
+    return CLIENT_LABELS[cid]
+  end
+  if type(ctx.server) == "string" and ctx.server ~= "" then
+    local lres, lerr = local_rex_api_call("client.list", { kinds = { "app" } })
+    if lerr == nil and type(lres) == "table" then
+      local label = find_label_for_client_id(lres.clients, cid)
+      if label ~= nil then
+        CLIENT_LABELS[cid] = label
+        return label
+      end
+    end
+  end
+  return nil
+end
+
+-- Select `sid`/`wid` in the caller's Rex.app on the server that actually owns `sid`.
+-- `rex.client.queue("session.select", ...)` is delivered over the home server's `client.action`
+-- response, so Rex.app only looks up `session_id` on the home server. For remote hosts, deliver
+-- `session.select` via `client.perform` on that remote server's connected `kind == "app"` client.
+-- For returning to the home server while `ctx.server` is a remote host, invoke the local `rex` CLI
+-- to verify/focus the block and trigger a detached `client.perform` on the home server.
+local function select_window_for_client(ctx, caller_label, target_host, target_srv, target_is_home, sid, wid, bid, preferred_home_client_id)
+  if type(sid) ~= "string" or sid == "" then
+    return false, wid
+  end
+  local active_remote = (ctx and type(ctx.server) == "string" and ctx.server ~= "") and ctx.server or nil
+
+  if target_is_home and active_remote == nil then
+    if ctx and ctx.client_id then
+      local sel_args = { session_id = sid }
+      if type(wid) == "string" and wid ~= "" then
+        sel_args.window_id = wid
+      end
+      local ok = pcall(rex.client.queue, "session.select", sel_args)
+      return ok, wid
+    end
+    return true, wid
+  end
+
+  if target_srv ~= nil then
+    local app_cid = find_app_client_id(target_srv, caller_label, nil)
+    if app_cid == nil then
+      return false, wid
+    end
+    local sel_args = { session_id = sid }
+    if type(wid) == "string" and wid ~= "" then
+      sel_args.window_id = wid
+    end
+    local ok, _, perr = pcall(target_srv.call, "client.perform", {
+      client_id = app_cid,
+      action = "session.select",
+      args = sel_args,
+      timeout_ms = 5000,
+    })
+    return (ok and perr == nil), wid
+  end
+
+  if target_is_home then
+    local fresh_wid = wid
+    if type(bid) == "string" and bid ~= "" then
+      local blks, berr = local_rex_api_call("session.list_blocks", { session_id = sid })
+      if berr ~= nil or type(blks) ~= "table" then
+        return false, wid
+      end
+      local found_wid = nil
+      for _, b in ipairs(blks.blocks or {}) do
+        if b.block_id == bid then
+          if type(b.window_id) == "string" and b.window_id ~= "" then
+            found_wid = b.window_id
+          end
+          break
+        end
+      end
+      if found_wid == nil then
+        return false, wid
+      end
+      fresh_wid = found_wid
+      local _, fberr = local_rex_api_call("session.focus_block", {
+        session_id = sid,
+        block_id = bid,
+      })
+      if fberr ~= nil then
+        return false, fresh_wid
+      end
+    end
+
+    local cres, cerr = local_rex_api_call("client.list", { kinds = { "app" } })
+    if cerr ~= nil or type(cres) ~= "table" then
+      return false, fresh_wid
+    end
+    local pref_cid = preferred_home_client_id or (ctx and ctx.client_id)
+    local app_cid = pick_app_client_id(cres.clients, caller_label, pref_cid)
+    if app_cid == nil then
+      return false, fresh_wid
+    end
+
+    local sel_args = { session_id = sid }
+    if type(fresh_wid) == "string" and fresh_wid ~= "" then
+      sel_args.window_id = fresh_wid
+    end
+    local ok_enc, payload = pcall(rex.json.encode, {
+      client_id = app_cid,
+      action = "session.select",
+      args = sel_args,
+      timeout_ms = 5000,
+    })
+    if not ok_enc or type(payload) ~= "string" then
+      return false, fresh_wid
+    end
+    local bin = find_local_rex_bin()
+    local ok_start = pcall(rex.exec.start, { bin, "--autostart=false", "api", "call", "client.perform", payload }, { detach = true })
+    return ok_start, fresh_wid
+  end
+
+  return false, wid
 end
 
 -- Resolve a server helper table for `name`.
@@ -381,6 +630,7 @@ rex.action{
       return nil
     end
 
+    local caller_label = resolve_caller_app_label(ctx)
     local return_key = nil
     local prev_return_target = nil
     if ctx
@@ -391,13 +641,15 @@ rex.action{
       local origin_server = (type(ctx.server) == "string" and ctx.server ~= "") and ctx.server or nil
       local origin_srv = resolve_server_by_name(origin_server, ctx.server)
       local origin_wid = find_block_window(origin_srv, ctx.session_id, ctx.block_id)
-      return_key = return_target_key(ctx.client_id, entry.block_id)
+      return_key = return_target_key(caller_label, entry.block_id)
       prev_return_target = RETURN_TARGETS[return_key]
       RETURN_TARGETS[return_key] = {
         server = origin_server,
         session_id = ctx.session_id,
         window_id = origin_wid,
         block_id = ctx.block_id,
+        client_id = ctx.client_id,
+        client_label = caller_label,
       }
     end
 
@@ -410,10 +662,17 @@ rex.action{
     end
 
     if ctx and ctx.client_id then
-      pcall(rex.client.queue, "session.select", {
-        session_id = entry.session_id,
-        window_id = wid,
-      })
+      select_window_for_client(
+        ctx,
+        caller_label,
+        entry.host,
+        entry.srv,
+        entry.is_local,
+        entry.session_id,
+        wid,
+        entry.block_id,
+        ctx.client_id
+      )
     end
 
     return {
@@ -451,14 +710,21 @@ rex.action{
       error(tostring(err), 0)
     end
 
-    local key = return_target_key(ctx and ctx.client_id, bid)
+    local caller_label = resolve_caller_app_label(ctx)
+    local key = return_target_key(caller_label, bid)
     local orig = RETURN_TARGETS[key]
     RETURN_TARGETS[key] = nil
+    if orig == nil and caller_label ~= nil then
+      local fallback_key = return_target_key(nil, bid)
+      orig = RETURN_TARGETS[fallback_key]
+      RETURN_TARGETS[fallback_key] = nil
+    end
 
     local restored = false
     local returned_to = nil
     if type(orig) == "table" and type(orig.session_id) == "string" and orig.session_id ~= "" then
-      local orig_srv, orig_is_local = resolve_server_by_name(orig.server, ctx_server)
+      local orig_srv, orig_is_home = resolve_server_by_name(orig.server, ctx_server)
+      local target_label = caller_label or orig.client_label
       if orig_srv ~= nil then
         local orig_wid = find_block_window(orig_srv, orig.session_id, orig.block_id)
         if orig_wid ~= nil then
@@ -467,32 +733,49 @@ rex.action{
             block_id = orig.block_id,
           })
           if fberr == nil then
+            local selected = true
             if ctx and ctx.client_id then
-              pcall(rex.client.queue, "session.select", {
+              selected = select_window_for_client(
+                ctx,
+                target_label,
+                orig.server or local_host_label(),
+                orig_srv,
+                orig_is_home,
+                orig.session_id,
+                orig_wid,
+                orig.block_id,
+                orig.client_id
+              )
+            end
+            if selected then
+              restored = true
+              returned_to = {
+                host = orig.server or local_host_label(),
                 session_id = orig.session_id,
                 window_id = orig_wid,
-              })
+                block_id = orig.block_id,
+              }
             end
-            restored = true
-            returned_to = {
-              host = orig.server or local_host_label(),
-              session_id = orig.session_id,
-              window_id = orig_wid,
-              block_id = orig.block_id,
-            }
           end
         end
-      elseif orig_is_local and ctx and ctx.client_id then
-        local sel_args = { session_id = orig.session_id }
-        if type(orig.window_id) == "string" and orig.window_id ~= "" then
-          sel_args.window_id = orig.window_id
-        end
-        if pcall(rex.client.queue, "session.select", sel_args) then
+      elseif orig_is_home then
+        local selected, fresh_wid = select_window_for_client(
+          ctx,
+          target_label,
+          local_host_label(),
+          nil,
+          true,
+          orig.session_id,
+          orig.window_id,
+          orig.block_id,
+          orig.client_id
+        )
+        if selected then
           restored = true
           returned_to = {
             host = local_host_label(),
             session_id = orig.session_id,
-            window_id = orig.window_id,
+            window_id = fresh_wid,
             block_id = orig.block_id,
           }
         end

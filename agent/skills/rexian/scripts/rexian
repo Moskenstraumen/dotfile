@@ -883,6 +883,42 @@ def print_session_result(result: dict, as_json: bool) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _finalize_worker_block(
+    host: str,
+    rex_sid: str,
+    wid: str,
+    bid: str,
+    label: str,
+    keep_open: bool,
+    already_closed: bool,
+) -> str:
+    if keep_open and not wid and bid:
+        try:
+            promoted = run_lua(host, {
+                "mode": "promote_block",
+                "host": host,
+                "rex_session": rex_sid,
+                "block_id": bid,
+                "label": label,
+            })
+            if promoted.get("ok") and promoted.get("window_id"):
+                wid = str(promoted["window_id"])
+        except Exception:
+            pass
+    if not keep_open and (wid or bid) and not already_closed:
+        try:
+            run_lua(host, {
+                "mode": "close_window" if wid else "close_block",
+                "host": host,
+                "rex_session": rex_sid,
+                "close_window": wid,
+                "close_block": bid,
+            })
+        except Exception:
+            pass
+    return wid
+
+
 def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> int:
     harness = resolve_harness(args.harness)
     cwd = args.cwd or default_cwd(args.host)
@@ -1083,30 +1119,15 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
             if info.get("settled"):
                 err_detail = str(info.get("error") or "").strip()
                 is_ok = (err_detail == "")
-                if args.keep_open and not wid and bid:
-                    try:
-                        promoted = run_lua(args.host, {
-                            "mode": "promote_block",
-                            "host": args.host,
-                            "rex_session": rex_sid,
-                            "block_id": bid,
-                            "label": label,
-                        })
-                        if promoted.get("ok") and promoted.get("window_id"):
-                            wid = str(promoted["window_id"])
-                    except Exception:
-                        pass
-                if not args.keep_open and (wid or bid) and not snap.get("closed"):
-                    try:
-                        run_lua(args.host, {
-                            "mode": "close_window" if wid else "close_block",
-                            "host": args.host,
-                            "rex_session": rex_sid,
-                            "close_window": wid,
-                            "close_block": bid,
-                        })
-                    except Exception:
-                        pass
+                wid = _finalize_worker_block(
+                    args.host,
+                    rex_sid,
+                    wid,
+                    bid,
+                    label,
+                    bool(args.keep_open),
+                    bool(snap.get("closed")),
+                )
                 return print_session_result({
                     "ok": is_ok,
                     "host": args.host,
@@ -1161,6 +1182,15 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
 
         if snap.get("exited"):
             code = int(snap.get("exit_code") or 1)
+            wid = _finalize_worker_block(
+                args.host,
+                rex_sid,
+                wid,
+                bid,
+                label,
+                bool(args.keep_open),
+                bool(snap.get("closed")),
+            )
             return print_session_result({
                 "ok": False,
                 "host": args.host,
@@ -1173,13 +1203,22 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                 "window_id": wid,
                 "block_id": bid,
                 "job_id": job_id,
-                "kept_open": True,
+                "kept_open": bool(args.keep_open),
                 "message": f"{harness} exited early with status {code}",
                 "reply": (info or {}).get("reply") or "",
                 "screen": snap.get("screen") or "",
             }, args.json)
 
         if snap.get("osc_state") in ("error", "failed"):
+            wid = _finalize_worker_block(
+                args.host,
+                rex_sid,
+                wid,
+                bid,
+                label,
+                bool(args.keep_open),
+                bool(snap.get("closed")),
+            )
             return print_session_result({
                 "ok": False,
                 "host": args.host,
@@ -1191,7 +1230,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                 "window_id": wid,
                 "block_id": bid,
                 "job_id": job_id,
-                "kept_open": True,
+                "kept_open": bool(args.keep_open),
                 "message": snap.get("osc_msg") or f"{harness} reported an error",
                 "reply": (info or {}).get("reply") or "",
                 "screen": snap.get("screen") or "",

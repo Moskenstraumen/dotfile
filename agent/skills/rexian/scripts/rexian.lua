@@ -16,6 +16,16 @@ local host = args.host or "mac"
 
 local TERMINAL = "com.superlogical.terminal"
 
+local TRANSIENT_LABELS = {
+  ["rexian-probe"] = true,
+  ["rexian-det"] = true,
+  ["rexian-exec"] = true,
+  ["rexian-base"] = true,
+  ["rex-exec"] = true,
+  ["rex-read"] = true,
+  ["rex-probe"] = true,
+}
+
 local function resolve_and_attach_session(explicit)
   local sid = nil
   local ls, lerr = rex.call("session.list", {})
@@ -102,6 +112,48 @@ local function close_worker(wid, bid)
     end
   end
   return werr or berr
+end
+
+local function block_age_sec(bid)
+  if type(bid) ~= "string" then
+    return nil
+  end
+  local h8, h4 = bid:match("^block:(%x%x%x%x%x%x%x%x)%-(%x%x%x%x)%-7")
+  if not h8 or not h4 then
+    return nil
+  end
+  local n8 = tonumber(h8, 16)
+  local n4 = tonumber(h4, 16)
+  if not n8 or not n4 then
+    return nil
+  end
+  local ms = n8 * 65536 + n4
+  return os.time() - (ms / 1000)
+end
+
+local function gc_dead_detached_blocks()
+  local blks, lerr = rex.call("session.list_blocks", { session_id = rex_sid })
+  if lerr ~= nil or type(blks) ~= "table" then
+    return
+  end
+  for _, b in ipairs(blks.blocks or {}) do
+    local is_terminal = (b.creator_name == nil or b.creator_name == TERMINAL)
+    local is_unowned = (b.owner == nil or b.owner == "")
+    if b.placement == "detached" and is_terminal and is_unowned then
+      local ok_p, proc, perr = pcall(term_call, "process", { block_id = b.block_id })
+      if ok_p and perr == nil and type(proc) == "table" and proc.last_exit ~= nil then
+        local label = b.label or ""
+        if TRANSIENT_LABELS[label] then
+          close_block(b.block_id)
+        else
+          local age = block_age_sec(b.block_id)
+          if age == nil or age >= 15 then
+            close_block(b.block_id)
+          end
+        end
+      end
+    end
+  end
 end
 
 local function promote_block(bid, label)
@@ -363,6 +415,7 @@ if mode == "detached_exec" then
 end
 
 if mode == "start" then
+  pcall(gc_dead_detached_blocks)
   local cwd = assert(args.cwd, "cwd is required")
   local command = assert(args.command, "command is required")
   local label = args.label or "rexian"
@@ -527,7 +580,7 @@ if mode == "wait" then
           snap.window_id = wid
         end
       end
-    elseif settled_hit then
+    else
       close_worker(wid, bid)
       snap.closed = true
     end

@@ -48,7 +48,7 @@ local function find_root_record(ps)
   return nil
 end
 
-local function block_status(srv, sid, bid)
+local function block_status(srv, sid, bid, proc)
   local ok, ps, err = pcall(srv.block.call, TERMINAL, "program_status", {
     session_id = sid,
     block_id = bid,
@@ -60,11 +60,16 @@ local function block_status(srv, sid, bid)
       return state
     end
   end
-  local pok, proc, perr = pcall(srv.block.call, TERMINAL, "process", {
-    session_id = sid,
-    block_id = bid,
-  })
-  if pok and perr == nil and type(proc) == "table" and proc.last_exit ~= nil then
+  if type(proc) ~= "table" then
+    local pok, p, perr = pcall(srv.block.call, TERMINAL, "process", {
+      session_id = sid,
+      block_id = bid,
+    })
+    if pok and perr == nil and type(p) == "table" then
+      proc = p
+    end
+  end
+  if type(proc) == "table" and proc.last_exit ~= nil then
     local code = type(proc.last_exit) == "table" and proc.last_exit.exit_code or 0
     return "exited(" .. tostring(code or 0) .. ")"
   end
@@ -121,31 +126,41 @@ local function collect_detached_items()
             for _, b in ipairs(blks.blocks or {}) do
               local label = b.label or ""
               local is_terminal = (b.creator_name == nil or b.creator_name == TERMINAL)
-              if b.placement == "detached" and is_terminal and not TRANSIENT_LABELS[label] then
+              if b.placement == "detached" and is_terminal then
                 local bid = b.block_id
-                local title = (label ~= "") and label or bid
-                local cwd = block_pwd(target.srv, sid, bid)
-                local state = block_status(target.srv, sid, bid)
-                local subtitle = target.label .. " / " .. session_name
-                if cwd ~= "" then
-                  subtitle = subtitle .. " | " .. cwd
-                end
-                local id = target.label .. "\t" .. sid .. "\t" .. bid
-                items[#items + 1] = {
-                  id = id,
-                  title = title,
-                  subtitle = subtitle,
-                  detail = state,
-                  icon = target.is_local and "terminal" or "server",
-                }
-                entries[id] = {
-                  host = target.label,
-                  srv = target.srv,
-                  is_local = target.is_local,
+                local pok, proc, perr = pcall(target.srv.block.call, TERMINAL, "process", {
                   session_id = sid,
                   block_id = bid,
-                  label = title,
-                }
+                })
+                local is_dead = pok and perr == nil and type(proc) == "table" and proc.last_exit ~= nil
+                local is_unowned = (b.owner == nil or b.owner == "")
+                if is_dead and is_unowned then
+                  pcall(target.srv.call, "block.close", { session_id = sid, block_id = bid })
+                elseif not TRANSIENT_LABELS[label] then
+                  local title = (label ~= "") and label or bid
+                  local cwd = block_pwd(target.srv, sid, bid)
+                  local state = block_status(target.srv, sid, bid, (pok and perr == nil) and proc or nil)
+                  local subtitle = target.label .. " / " .. session_name
+                  if cwd ~= "" then
+                    subtitle = subtitle .. " | " .. cwd
+                  end
+                  local id = target.label .. "\t" .. sid .. "\t" .. bid
+                  items[#items + 1] = {
+                    id = id,
+                    title = title,
+                    subtitle = subtitle,
+                    detail = state,
+                    icon = target.is_local and "terminal" or "server",
+                  }
+                  entries[id] = {
+                    host = target.label,
+                    srv = target.srv,
+                    is_local = target.is_local,
+                    session_id = sid,
+                    block_id = bid,
+                    label = title,
+                  }
+                end
               end
             end
           end

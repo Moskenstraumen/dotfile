@@ -784,6 +784,7 @@ def handle_detached(args: argparse.Namespace) -> int:
         "host": args.host,
         "rex_session": args.rex_session or "",
         "close_window": args.close_window or "",
+        "close_block": args.close_block or "",
         "cwd": cwd,
         "label": label,
         "timeout_sec": timeout_sec + 5,
@@ -980,6 +981,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                 "host": args.host,
                 "rex_session": args.rex_session or "",
                 "close_window": args.close_window or "",
+                "close_block": args.close_block or "",
                 "cwd": cwd,
                 "label": label,
                 "command": worker_cmd,
@@ -1033,6 +1035,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                 "rex_session": rex_sid,
                 "window_id": wid,
                 "block_id": bid,
+                "label": label,
                 "py_driver": PROBE_SOURCE,
                 "inspect_req_b64": encode_req(inspect_req),
                 "slice_sec": slice_sec,
@@ -1061,6 +1064,9 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
             time.sleep(min(10.0, 2.0 * reconnect_attempt))
             continue
 
+        rex_sid = str(snap.get("rex_session_id") or rex_sid)
+        wid = str(snap.get("window_id") or wid)
+
         info = None
         if snap.get("probe_raw"):
             try:
@@ -1077,13 +1083,27 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
             if info.get("settled"):
                 err_detail = str(info.get("error") or "").strip()
                 is_ok = (err_detail == "")
-                if not args.keep_open and wid and not snap.get("closed"):
+                if args.keep_open and not wid and bid:
+                    try:
+                        promoted = run_lua(args.host, {
+                            "mode": "promote_block",
+                            "host": args.host,
+                            "rex_session": rex_sid,
+                            "block_id": bid,
+                            "label": label,
+                        })
+                        if promoted.get("ok") and promoted.get("window_id"):
+                            wid = str(promoted["window_id"])
+                    except Exception:
+                        pass
+                if not args.keep_open and (wid or bid) and not snap.get("closed"):
                     try:
                         run_lua(args.host, {
-                            "mode": "close_window",
+                            "mode": "close_window" if wid else "close_block",
                             "host": args.host,
                             "rex_session": rex_sid,
                             "close_window": wid,
+                            "close_block": bid,
                         })
                     except Exception:
                         pass
@@ -1118,7 +1138,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
                 "block_id": bid,
                 "job_id": job_id,
                 "kept_open": False,
-                "message": snap.get("message") or "target Rex window closed before completion",
+                "message": snap.get("message") or "target Rex block was closed before completion",
                 "reply": (info or {}).get("reply") or "",
             }, args.json)
 
@@ -1198,7 +1218,12 @@ def main() -> int:
     )
     ap.add_argument("--thinking", default="", help=argparse.SUPPRESS)
     ap.add_argument("--rex-session", help="Specific Rex session ID or label on target host")
-    ap.add_argument("--keep-open", action="store_true", help="Keep Rex tab open after completion")
+    ap.add_argument("--keep-open", action="store_true", help="Promote and keep Rex tab open after completion")
+    ap.add_argument(
+        "--show-block",
+        help="Promote a detached rexian block on --host into an unfocused Rex tab and print its window ID",
+    )
+    ap.add_argument("--close-block", help="Close a detached or placed rexian block on --host")
     ap.add_argument("--close-window", help="Close a kept-open Rex window ID on --host")
     ap.add_argument("--attach-window", default="", help="Existing Rex window ID when re-attaching")
     ap.add_argument("--attach-block", default="", help="Existing Rex block ID to re-attach and wait on")
@@ -1238,6 +1263,7 @@ def main() -> int:
     stdin_prompt = None
     if (
         not args.attach_block
+        and not args.show_block
         and args.exec_cmd is None
         and not args.read_specs
         and args.prompt is None
@@ -1253,20 +1279,44 @@ def main() -> int:
         or bool(stdin_prompt and stdin_prompt.strip())
     )
 
-    if args.close_window and not has_main_action:
+    if args.show_block:
         try:
             res = run_lua(args.host, {
-                "mode": "close_window",
+                "mode": "promote_block",
                 "host": args.host,
                 "rex_session": args.rex_session or "",
-                "close_window": args.close_window,
+                "block_id": args.show_block,
+                "label": (args.name or "").strip(),
             })
         except RuntimeError as exc:
             sys.stderr.write(str(exc).rstrip() + "\n")
             return 1
         if not res.get("ok"):
-            sys.stderr.write(str(res.get("message") or "close_window failed").rstrip() + "\n")
+            sys.stderr.write(str(res.get("message") or "promote_block failed").rstrip() + "\n")
             return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("window_id") or "")
+        return 0
+
+    if (args.close_window or args.close_block) and not has_main_action:
+        try:
+            res = run_lua(args.host, {
+                "mode": "close_window" if args.close_window else "close_block",
+                "host": args.host,
+                "rex_session": args.rex_session or "",
+                "close_window": args.close_window or "",
+                "close_block": args.close_block or "",
+            })
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc).rstrip() + "\n")
+            return 1
+        if not res.get("ok"):
+            sys.stderr.write(str(res.get("message") or "close failed").rstrip() + "\n")
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.exec_cmd is not None or args.read_specs:

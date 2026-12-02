@@ -10,7 +10,7 @@ description: >-
 
 Use [scripts/rexian](./scripts/rexian) and [scripts/rexian.lua](./scripts/rexian.lua) from `mac` in two modes:
 
-1. **Interactive agent delegation** (default): opens an unfocused Rex tab on `--host` (`ali`, `stepmind`, or `mac`) running interactive `agy` or `pi`, survives `mac` sleep/SSH drops via automatic reconnect polling, verifies session + child-task settlement from the harness transcript, closes the tab, and returns the clean Markdown reply.
+1. **Interactive agent delegation** (default): runs interactive `agy` or `pi` inside a detached Rex block (`session.new_block`) on `--host` (`ali`, `stepmind`, or `mac`) so no sidebar tab is added during normal runs, survives `mac` sleep/SSH drops via automatic reconnect polling, verifies session + child-task settlement from the harness transcript, closes the detached block on completion (or auto-promotes it into an unfocused Rex tab on `--keep-open` or auth prompts), and returns the clean Markdown reply.
 2. **Deterministic zero-LLM inspection** (`--read` / `--exec`): runs inside a detached Rex terminal block (`session.new_block`) with base64 framing and automatic block cleanup—sub-second startup, 0 LLM tokens, no tab flicker, and byte-accurate output.
 
 > Always invoke `<skill-dir>/scripts/rexian` from the directory containing this `SKILL.md` (`~/.gemini/config/skills/rexian/scripts/rexian` in Antigravity `agy`; `~/.pi/agent/skills/rexian/scripts/rexian` in Pi). Do not invoke another client's skill path.
@@ -82,14 +82,16 @@ Run short reads and checks synchronously (`WaitMsBeforeAsync: 5000`–`10000` in
 
 - `--host <ali|stepmind|mac>`: target Rex host (defaults to `ali`).
 - `--cwd <abs-path>`: working directory on the target host (defaults to host workspace root).
-- `--name <label>`: Rex tab label (required for new interactive sessions; optional label for `--read`/`--exec`).
+- `--name <label>`: Rex block/tab label (required for new interactive sessions; optional label for `--read`/`--exec`).
 - `--harness <auto|agy|pi>`: target interactive CLI harness (`auto` matches the calling client; pass `agy` or `pi` explicitly for cross-harness dispatch).
 - `--session-id <id>`: resume an existing `agy` conversation ID or `pi` session ID on `--host`.
 - `--model <id>`: optional model override passed through to the target harness (`--model`). Defaults uniformly across all hosts (`mac`, `ali`, `stepmind`) to `gemini-4-neon` for `agy` and `gw/gpt-6.1-sol` for `pi` (combined with `high` when `--effort` is also omitted).
 - `--effort <level>`: optional reasoning effort override (`--effort` for `agy`, `--thinking` for `pi`). When `--model` is omitted, applies to the harness's default model across all hosts (default: `high`).
-- `--keep-open`: leave the Rex tab on `--host` open after completion.
+- `--keep-open`: promote the detached block into an unfocused Rex tab and keep it open after completion.
+- `--show-block <block_id>`: promote a running or kept detached `rexian` block on `--host` into an unfocused Rex tab and print its `window_id`.
+- `--close-block <block_id>`: close a detached or placed `rexian` block on `--host`.
 - `--close-window <window_id>`: close a kept-open Rex window on `--host`.
-- `--attach-window <window_id>` / `--attach-block <block_id>` / `--job-id <uuid>`: re-attach and collect an already-running `rexian` window after a client restart.
+- `--attach-window <window_id>` / `--attach-block <block_id>` / `--job-id <uuid>`: re-attach and collect an already-running `rexian` block/window after a client restart.
 - `--read <path[:start-end]>`: read file slice(s) in a detached Rex block (repeatable; `--max-lines 200`, `--raw` for raw bytes).
 - `--exec <shell-cmd>`: run a deterministic shell command in a detached Rex block (`--timeout 60`, `--max-bytes 262144`).
 - `--rex-session <id-or-label>`: attach to a specific Rex session on `--host`.

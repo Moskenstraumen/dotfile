@@ -1,8 +1,10 @@
 -- Rexian Lua driver for Rex servers:
 --   mode = "detached_exec" : fast zero-LLM probe / read / exec in a detached block
---   mode = "start"         : open an unfocused interactive agent window and return IDs immediately
---   mode = "wait"          : wait one bounded slice on an active window/job (reconnect-safe)
---   mode = "close_window"  : close a kept-open Rex window
+--   mode = "start"         : start an interactive agent in a detached block and return IDs immediately
+--   mode = "wait"          : wait one bounded slice on an active block/job (reconnect-safe, auto-promotes on auth/keep_open)
+--   mode = "promote_block" : promote a detached block into an unfocused Rex window
+--   mode = "close_window"  : close a Rex window (and optionally a block)
+--   mode = "close_block"   : close a detached or placed Rex block
 
 if os.getenv("REXIAN_CHILD") == "1" then
   error("nested rexian execution is forbidden inside a rexian worker", 0)
@@ -67,18 +69,167 @@ local function close_window(wid)
   return err
 end
 
-if type(args.close_window) == "string" and args.close_window ~= "" then
-  local cerr = close_window(args.close_window)
-  if mode == "close_window" then
-    if cerr ~= nil then
-      return { ok = false, state = "error", host = host, message = tostring(cerr) }
-    end
-    return { ok = true, state = "closed", host = host, window_id = args.close_window }
+local function close_block(bid)
+  if type(bid) ~= "string" or bid == "" then
+    return nil
   end
+  local _, err = rex.call("block.close", {
+    session_id = rex_sid,
+    block_id = bid,
+  })
+  return err
 end
 
+local function is_not_found_err(err)
+  if err == nil then
+    return false
+  end
+  local s = tostring(err):lower()
+  return s:find("not_found", 1, true) ~= nil or s:find("not found", 1, true) ~= nil
+end
+
+local function close_worker(wid, bid)
+  local werr = nil
+  local has_wid = type(wid) == "string" and wid ~= ""
+  if has_wid then
+    werr = close_window(wid)
+  end
+  local berr = nil
+  if type(bid) == "string" and bid ~= "" then
+    berr = close_block(bid)
+    if berr ~= nil and has_wid and is_not_found_err(berr) then
+      berr = nil
+    end
+  end
+  return werr or berr
+end
+
+local function promote_block(bid, label)
+  local blks, lerr = rex.call("session.list_blocks", { session_id = rex_sid })
+  if lerr ~= nil then
+    return nil, "session.list_blocks failed: " .. tostring(lerr)
+  end
+  local target = nil
+  for _, b in ipairs((blks and blks.blocks) or {}) do
+    if b.block_id == bid then
+      target = b
+      break
+    end
+  end
+  if not target then
+    return nil, "block not found: " .. tostring(bid)
+  end
+  if type(target.window_id) == "string" and target.window_id ~= "" then
+    return target.window_id, nil
+  end
+
+  local win_label = label
+  if type(win_label) ~= "string" or win_label == "" then
+    if type(target.label) == "string" and target.label ~= "" then
+      win_label = target.label
+    else
+      win_label = "rexian"
+    end
+  end
+
+  local win, werr = rex.call("session.new_window", {
+    session_id = rex_sid,
+    window_label = win_label,
+    focus = false,
+    layout = rex.layout.block{
+      flavor = "com.superlogical.terminal.shell",
+      label = win_label,
+      options = {
+        command = { "sh", "-c", "sleep 60" },
+        exit = { on_completion = true },
+      },
+    },
+  })
+  if werr ~= nil or not win or not win.window_id then
+    return nil, "new_window failed: " .. tostring(werr)
+  end
+
+  local carrier_wid = win.window_id
+  local placeholder_bid = win.block_ids and win.block_ids[1]
+  if type(placeholder_bid) ~= "string" or placeholder_bid == "" then
+    close_window(carrier_wid)
+    return nil, "carrier window missing placeholder block"
+  end
+
+  local _, merr = rex.call("session.move_block", {
+    session_id = rex_sid,
+    block_id = bid,
+    anchor_block_id = placeholder_bid,
+    direction = "horizontal",
+    side = "before",
+  })
+  if merr ~= nil then
+    close_window(carrier_wid)
+    return nil, tostring(merr)
+  end
+
+  close_block(placeholder_bid)
+  return carrier_wid, nil
+end
+
+local has_close_window = type(args.close_window) == "string" and args.close_window ~= ""
+local has_close_block = type(args.close_block) == "string" and args.close_block ~= ""
+
 if mode == "close_window" then
-  return { ok = false, state = "error", host = host, message = "close_window is required" }
+  if not has_close_window and not has_close_block then
+    return { ok = false, state = "error", host = host, message = "close_window is required" }
+  end
+  local cerr = close_worker(args.close_window or "", args.close_block or "")
+  if cerr ~= nil then
+    return { ok = false, state = "error", host = host, message = tostring(cerr) }
+  end
+  return {
+    ok = true,
+    state = "closed",
+    host = host,
+    window_id = args.close_window or "",
+    block_id = args.close_block or "",
+  }
+end
+
+if mode == "close_block" then
+  if not has_close_block then
+    return { ok = false, state = "error", host = host, message = "close_block is required" }
+  end
+  local cerr = close_worker(args.close_window or "", args.close_block)
+  if cerr ~= nil then
+    return { ok = false, state = "error", host = host, message = tostring(cerr) }
+  end
+  return {
+    ok = true,
+    state = "closed",
+    host = host,
+    window_id = args.close_window or "",
+    block_id = args.close_block,
+  }
+end
+
+if has_close_window or has_close_block then
+  close_worker(args.close_window or "", args.close_block or "")
+end
+
+if mode == "promote_block" then
+  local bid = args.block_id
+  if type(bid) ~= "string" or bid == "" then
+    return { ok = false, state = "error", host = host, message = "block_id is required" }
+  end
+  local wid, perr = promote_block(bid, args.label or "")
+  if perr ~= nil or not wid then
+    return { ok = false, state = "error", host = host, message = tostring(perr or "promote_block failed") }
+  end
+  return {
+    ok = true,
+    state = "promoted",
+    host = host,
+    rex_session_id = rex_sid,
+    window_id = wid,
+    block_id = bid,
+  }
 end
 
 local function read_full_terminal_text(bid, max_bytes)
@@ -216,23 +367,19 @@ if mode == "start" then
   local command = assert(args.command, "command is required")
   local label = args.label or "rexian"
 
-  local win, err = rex.call("session.new_window", {
+  local blk, err = rex.call("session.new_block", {
     session_id = rex_sid,
-    window_label = label,
-    focus = false,
-    layout = rex.layout.block{
-      flavor = "com.superlogical.terminal.shell",
-      label = label,
-      options = {
-        cwd = cwd,
-        size = { columns = 200, rows = 60 },
-        command = command,
-        exit = { on_completion = false },
-      },
+    flavor = "com.superlogical.terminal.shell",
+    label = label,
+    options = {
+      cwd = cwd,
+      size = { columns = 200, rows = 60 },
+      command = command,
+      exit = { on_completion = false },
     },
   })
-  if err ~= nil or not win or not win.window_id then
-    error("new_window failed: " .. tostring(err), 0)
+  if err ~= nil or not blk or not blk.block_id then
+    error("new_block failed: " .. tostring(err), 0)
   end
 
   return {
@@ -240,28 +387,29 @@ if mode == "start" then
     state = "started",
     host = host,
     rex_session_id = rex_sid,
-    window_id = win.window_id,
-    block_id = win.block_ids and win.block_ids[1] or "",
+    window_id = "",
+    block_id = blk.block_id,
   }
 end
 
 if mode == "wait" then
   local wid = args.window_id or ""
   local bid = assert(args.block_id, "block_id is required")
+  local label = args.label or "rexian"
   local py_driver = assert(args.py_driver, "py_driver is required")
   local inspect_req_b64 = assert(args.inspect_req_b64, "inspect_req_b64 is required")
   local slice_sec = tonumber(args.slice_sec) or 180
   local keep_open = args.keep_open == true
   local started_at = tonumber(args.started_at) or os.time()
 
-  local function block_exists()
+  local function find_block()
     local blks = rex.call("session.list_blocks", { session_id = rex_sid })
     for _, b in ipairs((blks and blks.blocks) or {}) do
       if b.block_id == bid then
-        return true
+        return b
       end
     end
-    return false
+    return nil
   end
 
   local function find_root_record(ps)
@@ -299,8 +447,8 @@ if mode == "wait" then
     if force_keep ~= nil then
       keep = force_keep
     end
-    if done and not keep and wid ~= "" then
-      close_window(wid)
+    if done and not keep then
+      close_worker(wid, bid)
     end
     local out = {
       done = done,
@@ -321,12 +469,16 @@ if mode == "wait" then
   end
 
   local function check_once(force_probe)
-    if not block_exists() then
+    local blk = find_block()
+    if not blk then
       local pr = probe(inspect_req_b64)
       return finish_wait(true, false, "window_closed", {
         probe_raw = pr and pr.raw or "",
         message = "target Rex block was closed before completion",
       }, false)
+    end
+    if wid == "" and type(blk.window_id) == "string" and blk.window_id ~= "" then
+      wid = blk.window_id
     end
 
     local proc = term_call("process", { block_id = bid })
@@ -356,25 +508,46 @@ if mode == "wait" then
     return nil
   end
 
+  local function maybe_return_terminal(snap)
+    if snap.done == true then
+      return snap
+    end
+    snap.rex_session_id = rex_sid
+    snap.window_id = wid
+    snap.block_id = bid
+    snap.probe_check = true
+    local settled_hit = snap.probe_raw and snap.probe_raw:find("REXIAN_SETTLED_TRUE", 1, true) ~= nil
+    local osc_err = (snap.osc_state == "error" or snap.osc_state == "failed")
+    if not (settled_hit or snap.exited or snap.auth_needed or osc_err) then
+      return nil
+    end
+    if snap.auth_needed or keep_open then
+      if wid == "" then
+        local pwid = promote_block(bid, label)
+        if pwid then
+          wid = pwid
+          snap.window_id = wid
+        end
+      end
+    elseif settled_hit then
+      close_worker(wid, bid)
+      snap.closed = true
+    end
+    return snap
+  end
+
   local slice_started = os.time()
   local last_probe_ts = 0
 
   -- Immediate check on entry (harvests tasks completed while Mac slept).
   local initial = check_once(true)
   if initial then
-    initial.rex_session_id = rex_sid
-    initial.window_id = wid
-    initial.block_id = bid
-    initial.probe_check = true
     last_probe_ts = os.time()
-    -- Return immediately to Python if exited, auth_needed, or osc_state terminal;
+    -- Return immediately to Python if exited, auth_needed, settled, or osc_state terminal;
     -- Python decodes probe_raw and decides whether settled is true.
-    if initial.exited or initial.auth_needed or (initial.probe_raw and initial.probe_raw:find("REXIAN_SETTLED_TRUE", 1, true) ~= nil) then
-      if not keep_open and initial.probe_raw and initial.probe_raw:find("REXIAN_SETTLED_TRUE", 1, true) ~= nil and wid ~= "" then
-        close_window(wid)
-        initial.closed = true
-      end
-      return initial
+    local done_initial = maybe_return_terminal(initial)
+    if done_initial then
+      return done_initial
     end
   end
 
@@ -402,20 +575,9 @@ if mode == "wait" then
       last_probe_ts = now2
       local snap = check_once(true)
       if snap then
-        if snap.done == true then
-          return snap
-        end
-        snap.rex_session_id = rex_sid
-        snap.window_id = wid
-        snap.block_id = bid
-        snap.probe_check = true
-        local settled_hit = snap.probe_raw and snap.probe_raw:find("REXIAN_SETTLED_TRUE", 1, true) ~= nil
-        if settled_hit or snap.exited or snap.auth_needed or snap.osc_state == "error" or snap.osc_state == "failed" then
-          if settled_hit and not keep_open and wid ~= "" then
-            close_window(wid)
-            snap.closed = true
-          end
-          return snap
+        local done_snap = maybe_return_terminal(snap)
+        if done_snap then
+          return done_snap
         end
       end
     end

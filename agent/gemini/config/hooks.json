@@ -1,5 +1,5 @@
 {
-  "block-carbon-subagent": {
+  "block-native-subagent": {
     "enabled": true,
     "PreToolUse": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.gemini/config/block-carbon-subagent.py",
+            "command": "python3 ~/.gemini/config/block-native-subagent.py",
             "timeout": 10
           }
         ]

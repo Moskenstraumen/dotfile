@@ -82,6 +82,7 @@ ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
 apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
 rm -rf "$GEMINI_CONFIG_ROOT/skills/rex-pane"
+rm -f "$GEMINI_CONFIG_ROOT/block-carbon-subagent.py"
 if [ "$(uname -s)" = Darwin ]; then
 	ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rexian/scripts"
 	apply_manifest ${MANIFEST_GEMINI_LOCAL[@]+"${MANIFEST_GEMINI_LOCAL[@]}"}

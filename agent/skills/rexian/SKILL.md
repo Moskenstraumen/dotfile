@@ -19,8 +19,8 @@ Use [scripts/rexian](./scripts/rexian) and [scripts/rexian.lua](./scripts/rexian
 
 | Need | Mode | Why |
 | :--- | :--- | :--- |
-| Remote multi-step analysis/edits, build/test loops, long job supervision, or tasks that must keep running while `mac` lid is closed | Interactive `rexian` (`<<'EOF'`, launched in background) | Runs autonomously inside the remote Rex server, survives `mac` sleep/disconnects, and returns only the settled summary |
-| Targeted file slice (`path:start-end`) or fast deterministic check (`git status`, `git diff`, process/log check) | `rexian --read` / `rexian --exec` | Zero LLM cold-start/tokens, sub-second, exact bytes |
+| Multi-turn or state-changing work on `mac`, `ali`, or `stepmind` (codebase investigation, file edits, worktree Git ops, build/test/debug loops, authorized `worklog` updates, or long/lid-close-resilient jobs) | Interactive `rexian` (`<<'EOF'`, launched in background) | Runs autonomously inside the target Rex server (defaults to `gemini-4-neon` on `agy`), survives `mac` sleep/disconnects, and returns only the settled summary |
+| Single-turn deterministic inspection on remote hosts (`path:start-end` slices, `git status`, `git diff`, process/log checks) | `rexian --read` / `rexian --exec` | Zero LLM cold-start/tokens, sub-second, exact bytes |
 
 ## Interactive delegation
 
@@ -32,7 +32,16 @@ Launch asynchronously so the main session stays responsive, parallel workers run
 Pass a descriptive `--name` for new sessions (resumed `--session-id` calls inherit the existing name if `--name` is omitted) and pass the self-contained prompt over stdin:
 
 ```bash
-# New remote session (inherits caller harness by default: agy -> agy, pi -> pi; remote defaults: agy -> gemini-4-neon/high, pi -> gw/gpt-6.1-sol/high)
+# New local multi-turn session on mac (inherits caller harness by default: agy -> agy, pi -> pi; uniform defaults on all hosts: agy -> gemini-4-neon/high, pi -> gw/gpt-6.1-sol/high)
+<skill-dir>/scripts/rexian \
+  --host mac \
+  --cwd /Users/moskenstraumen/Documents/Work/step \
+  --name local-refactor <<'EOF'
+Investigate `projects/...` and implement ... in an isolated `agent/<name>` worktree.
+Return the root-cause findings (`file:line`), commit SHA, `git show --stat`, and verification output.
+EOF
+
+# New remote session on ali or stepmind
 <skill-dir>/scripts/rexian \
   --host ali \
   --cwd /mnt/cpfs/xuyucheng-fileset/projects/steptron \
@@ -41,7 +50,7 @@ Inspect `playground/...` and implement ... in an isolated `agent/<name>` worktre
 Return the root-cause findings (`file:line`), commit SHA, `git show --stat`, and verification output.
 EOF
 
-# Resume an existing remote session (e.g. follow-up instruction or answering an open question)
+# Resume an existing session (e.g. follow-up instruction or answering an open question)
 <skill-dir>/scripts/rexian \
   --host ali \
   --cwd /mnt/cpfs/xuyucheng-fileset/projects/steptron \
@@ -76,9 +85,9 @@ Run short reads and checks synchronously (`WaitMsBeforeAsync: 5000`–`10000` in
 - `--name <label>`: Rex tab label (required for new interactive sessions; optional label for `--read`/`--exec`).
 - `--harness <auto|agy|pi>`: target interactive CLI harness (`auto` matches the calling client; pass `agy` or `pi` explicitly for cross-harness dispatch).
 - `--session-id <id>`: resume an existing `agy` conversation ID or `pi` session ID on `--host`.
-- `--model <id>`: optional model override passed through to the target harness (`--model`). For remote hosts (`--host` other than `mac`/`local`), defaults to `gemini-4-neon` for `agy` and `gw/gpt-6.1-sol` for `pi` (combined with `high` when `--effort` is also omitted); `--host mac` inherits local host defaults unless specified.
-- `--effort <level>`: optional reasoning effort override (`--effort` for `agy`, `--thinking` for `pi`). For remote sessions with no explicit `--model`, applies to the harness's remote default model (default: `high`).
-- `--keep-open`: leave the remote Rex tab open after completion.
+- `--model <id>`: optional model override passed through to the target harness (`--model`). Defaults uniformly across all hosts (`mac`, `ali`, `stepmind`) to `gemini-4-neon` for `agy` and `gw/gpt-6.1-sol` for `pi` (combined with `high` when `--effort` is also omitted).
+- `--effort <level>`: optional reasoning effort override (`--effort` for `agy`, `--thinking` for `pi`). When `--model` is omitted, applies to the harness's default model across all hosts (default: `high`).
+- `--keep-open`: leave the Rex tab on `--host` open after completion.
 - `--close-window <window_id>`: close a kept-open Rex window on `--host`.
 - `--attach-window <window_id>` / `--attach-block <block_id>` / `--job-id <uuid>`: re-attach and collect an already-running `rexian` window after a client restart.
 - `--read <path[:start-end]>`: read file slice(s) in a detached Rex block (repeatable; `--max-lines 200`, `--raw` for raw bytes).
@@ -90,5 +99,5 @@ Run short reads and checks synchronously (`WaitMsBeforeAsync: 5000`–`10000` in
 ## Rules
 
 - Never nest `rexian` inside a `rexian` worker (`REXIAN_CHILD=1` is rejected automatically).
-- Prefer `--read` (`path:start-end`) and `--exec` for fast slices and diff checks; use interactive `rexian` for multi-step remote reasoning, edits, verification loops, and lid-close-resilient jobs.
+- Handle single-turn read-only inspection directly (`read_file` or a single local read-only command on `mac`; `--read` `path:start-end` and `--exec` on remote hosts); use interactive `rexian` for multi-turn or state-changing work across `mac`, `ali`, and `stepmind`.
 - Access known CPFS paths on `ali` one directory level at a time, and pass an explicit `--timeout` when `--exec` runs builds or checks exceeding 60 seconds.

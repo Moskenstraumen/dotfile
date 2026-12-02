@@ -579,25 +579,21 @@ elif action == "inspect":
 PROBE_SOURCE = textwrap.dedent(HOST_PROBE_PY).strip()
 
 
-REMOTE_HARNESS_DEFAULTS = {
+HARNESS_DEFAULTS = {
     "agy": ("gemini-4-neon", "high"),
     "pi": ("gw/gpt-6.1-sol", "high"),
 }
 
 
-def is_remote_host(host: str) -> bool:
-    return (host or "").strip().lower() not in ("mac", "local", "")
-
-
 def rex_prefix(host: str) -> list[str]:
-    return ["rex"] if not is_remote_host(host) else ["rex", "-S", host]
+    return ["rex"] if (host or "").strip().lower() in ("mac", "local", "") else ["rex", "-S", host]
 
 
-def resolve_model_effort(host: str, harness: str, model: str, effort: str) -> tuple[str, str]:
+def resolve_model_effort(harness: str, model: str, effort: str) -> tuple[str, str]:
     resolved_model = (model or "").strip()
     resolved_effort = (effort or "").strip()
-    if is_remote_host(host) and not resolved_model and harness in REMOTE_HARNESS_DEFAULTS:
-        default_model, default_effort = REMOTE_HARNESS_DEFAULTS[harness]
+    if not resolved_model and harness in HARNESS_DEFAULTS:
+        default_model, default_effort = HARNESS_DEFAULTS[harness]
         resolved_model = default_model
         if not resolved_effort:
             resolved_effort = default_effort
@@ -890,7 +886,7 @@ def handle_interactive(args: argparse.Namespace, stdin_prompt: str | None) -> in
     harness = resolve_harness(args.harness)
     cwd = args.cwd or default_cwd(args.host)
     timeout_sec = 14400 if args.timeout is None else args.timeout
-    model, effort = resolve_model_effort(args.host, harness, args.model, args.effort or args.thinking)
+    model, effort = resolve_model_effort(harness, args.model, args.effort or args.thinking)
 
     is_reattach = bool(args.attach_block)
     if is_reattach:
@@ -1193,12 +1189,12 @@ def main() -> int:
     ap.add_argument(
         "--model",
         default="",
-        help="Optional model ID override passed through to the target harness (remote defaults: agy=gemini-4-neon, pi=gw/gpt-6.1-sol)",
+        help="Optional model ID override passed through to the target harness (defaults: agy=gemini-4-neon, pi=gw/gpt-6.1-sol)",
     )
     ap.add_argument(
         "--effort",
         default="",
-        help="Optional reasoning effort override (--effort for agy, --thinking for pi; remote defaults to high with default model)",
+        help="Optional reasoning effort override (--effort for agy, --thinking for pi; defaults to high with default model)",
     )
     ap.add_argument("--thinking", default="", help=argparse.SUPPRESS)
     ap.add_argument("--rex-session", help="Specific Rex session ID or label on target host")

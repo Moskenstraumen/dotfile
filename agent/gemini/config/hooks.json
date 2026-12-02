@@ -1,0 +1,17 @@
+{
+  "block-carbon-subagent": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent|define_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/block-carbon-subagent.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

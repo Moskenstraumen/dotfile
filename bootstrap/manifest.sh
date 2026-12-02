@@ -70,6 +70,8 @@ MANIFEST_GEMINI=(
 )
 
 MANIFEST_GEMINI_LOCAL=(
+	"agent/gemini/config/hooks.json|$HOME/.gemini/config/hooks.json"
+	"agent/gemini/config/block-carbon-subagent.py|$HOME/.gemini/config/block-carbon-subagent.py"
 	"agent/skills/rexian/SKILL.md|$HOME/.gemini/config/skills/rexian/SKILL.md"
 	"agent/skills/rexian/scripts/rexian|$HOME/.gemini/config/skills/rexian/scripts/rexian"
 	"agent/skills/rexian/scripts/rexian.lua|$HOME/.gemini/config/skills/rexian/scripts/rexian.lua"

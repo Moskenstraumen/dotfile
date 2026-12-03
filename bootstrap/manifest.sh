@@ -49,6 +49,7 @@ MANIFEST_PI=(
 # Declarative Gemini / Antigravity CLI leaves; credentials, conversations and runtime state stay local.
 MANIFEST_GEMINI=(
 	"agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
+	"agent/gemini/config/block-subagent.py|$HOME/.gemini/config/block-subagent.py"
 	"agent/gemini/config/mcp_config.json|$HOME/.gemini/config/mcp_config.json"
 	"agent/gemini/config/skills.json|$HOME/.gemini/config/skills.json"
 	"agent/gemini/antigravity-cli/settings.json|$HOME/.gemini/antigravity-cli/settings.json"

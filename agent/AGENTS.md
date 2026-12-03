@@ -21,9 +21,9 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 
 # Delegation
 
-- Run single-host work directly in the target host's Orca workspace (`mac`, `ali`, or `stepmind`), using direct tools or native subagents for local reads, research, and single-task work.
-- Use Orca `orchestration` (`worker-start`, `send`, `reply`, `worker-read`) for parallel or isolated worktree changes, cross-host coordination (`--on ali` / `--on stepmind`, including unattended `ali` <-> `stepmind` deployment and evaluation SOPs), task DAGs and supervision, or cross-agent collaboration (`antigravity` / `pi`). Use `orca-cli` for one-way handoffs, worktree and terminal management, and Orca's embedded browser.
-- Dispatched Orca workers (prompts with Task/Dispatch IDs) execute tools directly within their assigned scope, return verifiable evidence (`file:line`, commit SHA, diffs, verification output) via `worker_done`, and never initiate remote `--on` placement themselves (ask the coordinator instead).
+- Main interactive sessions run `antigravity` (`agy`) in the target host's Orca workspace (`mac`, `ali`, or `stepmind`), with native subagents (`invoke_subagent`, `define_subagent`) disabled by the `block-subagent` `PreToolUse` hook. Handle simple local reads, checks, and single-turn work directly.
+- Use Orca `orchestration` (`worker-start`, `send`, `reply`, `worker-read`) for delegated subagent work: parallel or isolated worktree changes, multi-turn codebase investigations, cross-host coordination (`--on ali` / `--on stepmind`, including unattended `ali` <-> `stepmind` deployment and evaluation SOPs), task DAGs and supervision, or background jobs. Default to `--agent pi --model gw/gpt-6.1-sol --effort high` unless another agent, model, or effort is explicitly requested. Use `orca-cli` for one-way handoffs, worktree and terminal management, and Orca's embedded browser.
+- Dispatched Orca workers (prompts with Task/Dispatch IDs, typically `pi`) execute tools directly within their assigned scope, return verifiable evidence (`file:line`, commit SHA, diffs, verification output) via `worker_done`, and never initiate remote `--on` placement themselves (ask the coordinator instead).
 - Give every delegated worker a self-contained prompt with full context, exact paths, non-overlapping file ownership across concurrent workers, and verification commands, and inspect actual diffs and verification output before claiming completion, not just worker summaries.
 
 # Git workflow

@@ -78,6 +78,38 @@ ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
 apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
 
+# Merge block-subagent into local hooks.json without overwriting host-specific Orca hooks.
+python3 - "$GEMINI_CONFIG_ROOT/hooks.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+data = {}
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read().strip()
+        if raw:
+            data = json.loads(raw)
+data["block-subagent"] = {
+    "enabled": True,
+    "PreToolUse": [
+        {
+            "matcher": "invoke_subagent|define_subagent",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "python3 ~/.gemini/config/block-subagent.py",
+                    "timeout": 10,
+                }
+            ],
+        }
+    ],
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
+
 if ! have agy; then
 	warn 'agy CLI is unavailable; run setup.sh on macOS to install antigravity-cli'
 elif [ ! -f "$AGY_CLI_ROOT/jetski_state.pbtxt" ]; then

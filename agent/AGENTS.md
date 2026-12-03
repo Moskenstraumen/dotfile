@@ -28,7 +28,7 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 
 # Git workflow
 
-- Isolate independent code tasks in Orca-managed worktrees (`orca worktree create` or `orca orchestration worker-start --worktree new-child|new-top-level`, stored under `$HOME/orca/workspaces/<repo>/<name>`), rather than hand-creating `.worktrees/` directories; initialize submodules from local gitdirs without network fetches when needed.
+- Isolate independent code tasks in Orca-managed worktrees (`orca worktree create` or `orca orchestration worker-start --worktree new-child|new-top-level`, stored under `$HOME/orca/workspaces/<repo>/<name>`), rather than hand-creating `.worktrees/` directories; explicitly pass `--base-branch <main-checkout-branch>` so task branches start from the main checkout's current branch instead of the repo default branch, and initialize submodules from local gitdirs without network fetches when needed.
 - Commit verified changes locally on the task branch with scoped single-line Conventional Commit messages; push only when explicitly requested (PRs are user-managed).
 - Merge into the main checkout's base branch when asked or before using changes outside the worktree (submissions, snapshots, deployment, evaluation).
 - Before merging, check main-checkout status and ask on overlapping uncommitted files or conflicts (no unrequested stash, overwrite, or conflict resolution); rebase onto an advanced base branch first and merge with `--ff-only` (never leave merge commits).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terminal window title for Rex tabs: conversation title + [active background tasks].
+# Terminal window title: conversation title + [active background tasks].
 # Falls back to conversation_summaries.db when agy omits conversation_title for new conversations,
 # then to directory basename before the conversation gets a title.
 set -euo pipefail

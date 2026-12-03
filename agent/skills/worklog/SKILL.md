@@ -13,7 +13,7 @@ description: >-
 ## 1. 执行顺序（写入前必走）
 
 1. **权限与身份检查**
-   - 处于 `rex-pane` 子会话（`REX_PANE_CHILD=1`）时，飞书文档与 `INDEX.md` 均为只读；禁止写入，须把一手证据与结论返回 `mac` 主会话统一记录。
+   - 处于 Orca 派发的 worker 会话（prompt 携带 Task/Dispatch ID）时，飞书文档与 `INDEX.md` 均为只读；禁止写入，须把一手证据与结论返回协调者统一记录。
    - 全部飞书读写显式传 `--as bot`；权限失败时立即停止并如实报告，禁止静默回退到 `--as user`。
    - 禁止把实验报告或草稿写入本地或远端磁盘（CLI 瞬时临时 PNG 与载荷须在当次操作完成后立即删除；正常训练日志、数据与 checkpoint 不受此限）。
 2. **定位目标文档**
@@ -52,6 +52,7 @@ description: >-
 - **溯源集中存放**：完整路径、`exp_name`、`run_name`、镜像、8 位 commit 与最终生效配置集中放入 `Task setting` 固定基线代码块或条目末尾 `References` 的 `yaml` 代码块；条目沿用固定基线时注明“沿用 Task setting”即可，不重复抄录路径。
 
 ### 命名对齐与表格约束
+- **实验目录与 `exp_name` / `run_name` 命名**：完整产物目录统一为 `<exp_name>/<run_name>_<train_job_id>`。`exp_name` 统一为 `<model>_<data>_<method>`（不含提交日期，按真实方法名如 `opsd`、`mopd`、`ptc-ppo`、`ptc-grpo`、`dtc-ppo`、`mix-ppo` 聚类，同模型同数据同方法的变体留在同一 `exp_name` 下）。无 `<tag>` 时 `run_name` 为 `<shape>_<MMDD>`，有 `<tag>` 时为 `<tag>_<shape>_<MMDD>`；`<shape>` 为 `{groups}x{fanout}_it{N}_lr{lr}`（无 `lr` 的 rollout-only 任务为 `{groups}x{fanout}_it{N}`），不再拼接 `wu` / `stale` / `tis`（完整超参以 `.runtime/<exp_name>/<run_dir>/run.json` 为准）；`<tag>` 默认为空，自定义须满足 `^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$`（1 至 24 字符，仅小写字母、数字与单个连字符 `-`，不含 `_` 且不能为 `<N>x<M>`），`<MMDD>` 为提交日期（CST，仅写在 `run_name` 中）。
 - **第 1 列逐字对齐**：有实际 run 时，表格第 1 列必须与真实 `exp_name` 或 `run_name` 逐字对齐，不自造别名：
   - 同 `exp_name` 扫参：在表前写一行 `exp_name: <真实 exp_name>`，表内第 1 列写 `run_name`。
   - 同 `run_name` 跨实验：在表前写一行 `run_name: <真实 run_name>`，表内第 1 列写 `exp_name`。
@@ -147,7 +148,7 @@ ckpt_dir: /mnt/cpfs/...
 
 ## 4. Training dynamics 画图与插图流程
 
-画图脚本在远端 `ali` 上位于 `~/.pi/agent/skills/worklog/scripts/plot_dynamics.py`（`mac` 侧调度使用当前客户端自己的 `<rex-pane-skill-dir>/scripts/rex-pane`），指标分组严格对齐 `ali:6006` TensorBoard 的自动置顶预设：
+画图脚本在 `ali` 上位于 `<worklog-skill-dir>/scripts/plot_dynamics.py`（`agy` 下为 `~/.gemini/config/skills/worklog`，Pi 下为 `~/.pi/agent/skills/worklog`），指标分组严格对齐 `ali:6006` TensorBoard 的自动置顶预设：
 
 - **`rl` 预设（11 个置顶标量，分 4 图）**：
   - `reward.png`：`harbor_selected/overall/native_accuracy`、`harbor_selected/overall/penalty_turns/sample_rate`、`harbor_selected/overall/total_generated_tokens_per_sample/mean`、`harbor_selected/overall/total_turns_per_sample/mean`
@@ -164,18 +165,18 @@ ckpt_dir: /mnt/cpfs/...
 
 1. **在 `ali` 生成 PNG、标量摘要与置顶 `tb_link`**（`ali` 系统 `python3` 已含 `matplotlib` 与 `tensorboard`；支持传相对 `<exp_name>/<run_name>` 或绝对路径，也支持 `--layout grid` 输出单张总览图、`--smooth 0.6` 叠加 EMA、`--extra group=tag1,tag2` 追加标量）：
    ```bash
-   <rex-pane-skill-dir>/scripts/rex-pane --host ali \
-     --cwd /mnt/cpfs/cache/xuyucheng/runs/tensorboard \
-     --exec 'python3 ~/.pi/agent/skills/worklog/scripts/plot_dynamics.py \
-       /tmp/wl_figs \
-       runA=exp/run_a \
-       runB=exp/run_b \
-       --preset auto --summary --tb-url'
+   # 在 ali 上直接执行（也可从 mac 通过 ssh ali 执行）
+   cd /mnt/cpfs/cache/xuyucheng/runs/tensorboard && \
+   python3 <worklog-skill-dir>/scripts/plot_dynamics.py \
+     /tmp/wl_figs \
+     runA=exp/run_a \
+     runB=exp/run_b \
+     --preset auto --summary --tb-url
    ```
 2. **拉回 `mac` 瞬时目录并插入目标章节**（`docs +media-insert` 仅接受底层 `obj_token`、不支持 `/wiki/...` URL，且固定插在文末，随后用 `block_move_after` 移入 `Training dynamics` 节；`--file` 仅接受相对 CWD 的 `./...` 路径；插完立即删除 `mac` 与 `ali` 上的 `/tmp/wl_figs`）：
    ```bash
    mkdir -p /tmp/wl_figs
-   <rex-pane-skill-dir>/scripts/rex-pane --host ali --max-bytes 4000000      --exec 'tar -C /tmp/wl_figs -czf - . | base64 | tr -d "\n"; rm -rf /tmp/wl_figs'      | tail -n 1 | base64 -d | tar -xzf - -C /tmp/wl_figs
+   ssh ali 'tar -C /tmp/wl_figs -czf - . && rm -rf /tmp/wl_figs' | tar -xzf - -C /tmp/wl_figs
    OBJ_TOKEN="$(lark-cli wiki +node-get --node-token "<wiki_token>" --as bot --format json | jq -r '.data.obj_token')"
    # 逐图插入文末（禁止传 --caption，不给图片写 description），收集返回的 block_id 后用 block_move_after 移至 Training dynamics 段落之后
    (cd /tmp/wl_figs && lark-cli docs +media-insert --as bot --doc "$OBJ_TOKEN" --file ./reward.png)

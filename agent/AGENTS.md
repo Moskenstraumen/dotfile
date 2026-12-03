@@ -21,21 +21,18 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 
 # Delegation
 
-- In the top-level `mac` `agy` session (regardless of the active model), focus on planning, decisions, evidence review, and user replies. Route execution by round count and side effects:
-  - **Single-turn read-only actions (handle directly in the main session)**: actions that finish in one tool round without modifying state — reading 1–2 known local files (`read_file`), running a single read-only local check (`git status`, `git diff`, or `git log`), or running synchronous `rexian --read` (`path:start-end`) / `rexian --exec` for fast zero-LLM remote file slices, status checks, and diff verification (instead of `ssh <host>` chains, screen-polling, or dumping full source files into context).
-  - **Multi-turn or state-changing work (delegate via async interactive `rexian`)**: anything requiring two or more tool rounds, unknown-file search or codebase investigation, any file, config, Git, or Feishu modification, build/test/debug loops, or long or lid-close-resilient jobs. Dispatch locally with `--host mac` and remotely with `--host ali` or `--host stepmind`, using your own client's `rexian` skill directory rather than another client's.
-- Do not call `invoke_subagent` or `define_subagent` in the top-level `mac` `agy` session: delegate through `rexian` instead (the `PreToolUse` hook blocks native subagent tools in top-level `mac` `agy` sessions).
-- Inside a `rexian` worker (`REXIAN_CHILD=1`), in a non-`mac` `agy` session, or in `pi`, execute tool calls directly instead of delegating routine actions. For `mac`-local or remote parallel or isolated subtasks from `pi`, use interactive `rexian`.
-- Interactive `rexian` defaults uniformly across all hosts (`mac`, `ali`, `stepmind`) to `gemini-4-neon` with `--effort high` for `agy` and `gw/gpt-6.1-sol` with `--effort high` for `pi` (override with explicit `--model` or `--effort` when needed). Never nest `rexian` on a remote host or inside a `rexian` worker (`REXIAN_CHILD=1`).
-- Give every delegated worker a self-contained prompt that states it is a delegated worker executing tools directly, plus full context, exact paths, read-only vs edit scope, and verification commands. For any worker authorized to edit or run Git operations, assign non-overlapping files across concurrent workers, include all Git workflow and Change boundaries rules verbatim, and inspect actual diffs and verification output directly (via `read_file`, local `git diff`, or `rexian --exec`) before claiming completion, not just worker summaries.
+- Run single-host work directly in the target host's Orca workspace (`mac`, `ali`, or `stepmind`), using direct tools or native subagents for local reads, research, and single-task work.
+- Use Orca `orchestration` (`worker-start`, `send`, `reply`, `worker-read`) for parallel or isolated worktree changes, cross-host coordination (`--on ali` / `--on stepmind`, including unattended `ali` <-> `stepmind` deployment and evaluation SOPs), task DAGs and supervision, or cross-agent collaboration (`antigravity` / `pi`). Use `orca-cli` for one-way handoffs, worktree and terminal management, and Orca's embedded browser.
+- Dispatched Orca workers (prompts with Task/Dispatch IDs) execute tools directly within their assigned scope, return verifiable evidence (`file:line`, commit SHA, diffs, verification output) via `worker_done`, and never initiate remote `--on` placement themselves (ask the coordinator instead).
+- Give every delegated worker a self-contained prompt with full context, exact paths, non-overlapping file ownership across concurrent workers, and verification commands, and inspect actual diffs and verification output before claiming completion, not just worker summaries.
 
 # Git workflow
 
-- Isolate each task/session in one worktree at `<repo-parent>/.worktrees/<repo>/<name>` on branch `agent/<name>` from the main checkout's symbolic branch (ask if HEAD is detached), and initialize submodules from the main checkout's local gitdirs without network fetches.
-- Commit verified changes locally on `agent/<name>` with scoped single-line Conventional Commit messages; push only when explicitly requested (PRs are user-managed).
+- Isolate independent code tasks in Orca-managed worktrees (`orca worktree create` or `orca orchestration worker-start --worktree new-child|new-top-level`, stored under `$HOME/orca/workspaces/<repo>/<name>`), rather than hand-creating `.worktrees/` directories; initialize submodules from local gitdirs without network fetches when needed.
+- Commit verified changes locally on the task branch with scoped single-line Conventional Commit messages; push only when explicitly requested (PRs are user-managed).
 - Merge into the main checkout's base branch when asked or before using changes outside the worktree (submissions, snapshots, deployment, evaluation).
 - Before merging, check main-checkout status and ask on overlapping uncommitted files or conflicts (no unrequested stash, overwrite, or conflict resolution); rebase onto an advanced base branch first and merge with `--ff-only` (never leave merge commits).
-- If unmerged, state the branch, commit, and worktree path and ask whether to merge; after merge or explicit discard, remove the worktree and task branch and prune worktree references.
+- If unmerged, state the branch, commit, and worktree path and ask whether to merge; after merge or explicit discard, remove the worktree cleanly via `orca worktree rm`, delete the task branch, and prune worktree references.
 
 # Change boundaries
 
@@ -46,5 +43,5 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 # Research records
 
 - Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record or its index.
-- Inside a `rexian` worker (`REXIAN_CHILD=1`) or any worker not explicitly authorized to publish a worklog update, Feishu documents and the worklog index are read-only; return findings to the main agent to decide, and run the actual `worklog` fetch/plot/lint/write/verify sequence through a single explicitly authorized `--host mac` interactive `rexian` worker (never concurrent writers).
+- Inside a dispatched Orca worker (prompt carrying Task/Dispatch ID) or any session not explicitly authorized to publish a worklog update, Feishu documents and `INDEX.md` are read-only; return findings to the coordinator, and run the actual `worklog` fetch/plot/lint/write/verify sequence through a single authorized `mac` session or worker (never concurrent writers).
 - Never write experiment reports or report drafts to disk on any local or remote host.

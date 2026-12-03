@@ -30,8 +30,6 @@ fi
   IFS= read -r BG_TASKS
   IFS= read -r SUB_RUN
   IFS= read -r COLS
-  IFS= read -r CONV_ID
-  IFS= read -r TRANSCRIPT_PATH
 } < <(
   printf '%s' "$PAYLOAD" | jq -r --arg settings "$SETTINGS_JSON" '
     def fmt_count($v):
@@ -149,30 +147,9 @@ fi
     ),
     (.task_count // 0),
     (if (.subagents | type) == "array" then ([.subagents[] | select(.status == "running")] | length) else 0 end),
-    (.terminal_width // 120),
-    (.conversation_id // .session_id // ""),
-    (.transcript_path // "")
-  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n0\n\n\n0\n0\n120\n\n\n'
+    (.terminal_width // 120)
+  ' 2>/dev/null || printf 'idle\n\n\n\n\n\n\n0\n\n\n0\n0\n120\n'
 )
-
-if [ -n "${REXIAN_STATE_FILE:-}" ]; then
-  TMP_STATE="${REXIAN_STATE_FILE}.tmp.$$"
-  jq -nc \
-    --arg cid "${CONV_ID:-}" \
-    --arg tp "${TRANSCRIPT_PATH:-}" \
-    --arg st "${STATE:-idle}" \
-    --argjson bg "${BG_TASKS:-0}" \
-    --argjson sub "${SUB_RUN:-0}" \
-    '{conversation_id:$cid, transcript_path:$tp, agent_state:$st, task_count:$bg, running_subagents:$sub}' \
-    > "$TMP_STATE" 2>/dev/null && mv -f "$TMP_STATE" "$REXIAN_STATE_FILE" 2>/dev/null || rm -f "$TMP_STATE"
-  if [ -n "${REXIAN_TTY:-}" ] && [ -w "$REXIAN_TTY" ]; then
-    if [ "${STATE:-idle}" = "idle" ] && [ "${BG_TASKS:-0}" -eq 0 ] && [ "${SUB_RUN:-0}" -eq 0 ] && [ -n "${CONV_ID:-}" ]; then
-      printf '\033]7501;state=done:app=agy\033\\' > "$REXIAN_TTY" 2>/dev/null || true
-    else
-      printf '\033]7501;state=working:app=agy\033\\' > "$REXIAN_TTY" 2>/dev/null || true
-    fi
-  fi
-fi
 
 SEGMENTS=()
 

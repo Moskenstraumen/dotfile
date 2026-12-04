@@ -28,20 +28,10 @@ GEMINI_ROOT="$HOME/.gemini"
 AGY_CLI_ROOT="$GEMINI_ROOT/antigravity-cli"
 GEMINI_CONFIG_ROOT="$GEMINI_ROOT/config"
 
-preflight_manifest() {
-	local entry source
-	for entry in "$@"; do
-		source="$DOTFILES_ROOT/${entry%%|*}"
-		if [ ! -f "$source" ] || [ -L "$source" ]; then
-			die "$source: not a regular file in the checkout; nothing was linked"
-		fi
-	done
-}
-
 preflight_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
 
-persist_root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
-if [ "$(uname -s)" != Darwin ] && [ -n "$persist_root" ] && [ "$persist_root" != "$HOME" ] && [ -d "$persist_root/.pi" ]; then
+persist_root="$(detect_persist_root)"
+if [ -n "$persist_root" ]; then
 	mkdir -p "$persist_root/.gemini"
 	if [ ! -L "$GEMINI_ROOT" ]; then
 		if [ -e "$GEMINI_ROOT" ]; then
@@ -57,16 +47,6 @@ if [ "$(uname -s)" != Darwin ] && [ -n "$persist_root" ] && [ "$persist_root" !=
 		ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"
 	fi
 fi
-
-ensure_real_directory() {
-	local dir="$1" backup
-	if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
-		backup="${dir}.backup.$(date +%Y%m%d%H%M%S)"
-		mv "$dir" "$backup"
-		log "backed up $dir -> $backup"
-	fi
-	mkdir -p "$dir"
-}
 
 if [ ! -L "$GEMINI_ROOT" ] || [ ! -d "$GEMINI_ROOT" ]; then
 	ensure_real_directory "$GEMINI_ROOT"

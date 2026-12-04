@@ -155,6 +155,10 @@ install_nvim || failed+=(neovim)
 install_release_binary tree-sitter/tree-sitter tree-sitter \
 	"/tree-sitter-${release_os}-${ts_arch}\\.gz$" || failed+=(tree-sitter)
 
+# Required by agy statusline.sh and title.sh.
+install_release_binary jqlang/jq jq \
+	"/jq-${release_os}-${go_arch}$" || failed+=(jq)
+
 log "installing nvm and node ${NODE_VERSION}"
 install_nvm || failed+=(nvm)
 
@@ -179,9 +183,12 @@ if ! have pi; then
 fi
 bash "$DOTFILES_ROOT/bootstrap/pi.sh" || failed+=(pi-config)
 
-# Run gemini.sh before checking `have agy` so persistent $persist_root/.gemini/bin/agy
-# is relinked into $INSTALL_DIR first when /root was wiped across container restarts.
-bash "$DOTFILES_ROOT/bootstrap/gemini.sh" || true
+# Relink persistent $persist_root/.gemini/bin/agy into $INSTALL_DIR before checking
+# `have agy` when /root was wiped across container restarts.
+persist_root="$(detect_persist_root)"
+if [ -n "$persist_root" ] && [ -x "$persist_root/.gemini/bin/agy" ]; then
+	ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"
+fi
 
 if ! have agy; then
 	install_agy() {
@@ -239,8 +246,8 @@ if ! have agy; then
 				bin_src="$tmp/payload"
 				;;
 		esac
-		persist_root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
-		if [ "$os" != darwin ] && [ -n "$persist_root" ] && [ "$persist_root" != "$HOME" ] && [ -d "$persist_root/.pi" ]; then
+		persist_root="$(detect_persist_root)"
+		if [ -n "$persist_root" ]; then
 			mkdir -p "$persist_root/.gemini/bin" "$INSTALL_DIR"
 			install -m 0755 "$bin_src" "$persist_root/.gemini/bin/agy"
 			ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"

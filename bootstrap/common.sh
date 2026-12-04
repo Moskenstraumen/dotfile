@@ -72,6 +72,40 @@ link_managed_path() {
 	log "linked $target -> $source"
 }
 
+# Verify every manifest source is a regular file in the checkout before linking.
+preflight_manifest() {
+	local entry source
+	for entry in "$@"; do
+		source="$DOTFILES_ROOT/${entry%%|*}"
+		if [ ! -f "$source" ] || [ -L "$source" ]; then
+			die "$source: not a regular file in the checkout; nothing was linked"
+		fi
+	done
+}
+
+# Ensure $1 exists as a real directory, backing up any symlink or non-directory.
+ensure_real_directory() {
+	local dir="$1" backup
+	if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+		backup="${dir}.backup.$(date +%Y%m%d%H%M%S)"
+		mv "$dir" "$backup"
+		log "backed up $dir -> $backup"
+	fi
+	mkdir -p "$dir"
+}
+
+# Return the persistent filesystem root above $DOTFILES_ROOT on remote Linux boxes
+# (e.g. /mnt/cpfs/xuyucheng-fileset when dotfile lives under <root>/projects/dotfile),
+# or empty on macOS / when no persistent .pi directory exists there.
+detect_persist_root() {
+	local root
+	[ "$(uname -s)" != Darwin ] || return 0
+	root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
+	if [ -n "$root" ] && [ "$root" != "$HOME" ] && [ -d "$root/.pi" ]; then
+		printf '%s\n' "$root"
+	fi
+}
+
 # Link every "source|target" entry passed in. Relative sources resolve
 # against DOTFILES_ROOT so the repo works from any checkout location.
 apply_manifest() {

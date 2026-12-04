@@ -31,43 +31,63 @@ fi
 
 PI_HOME="$HOME/.pi"
 PI_ROOT="$PI_HOME/agent"
-persist_root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
-if [ "$(uname -s)" != Darwin ] && [ -n "$persist_root" ] && [ "$persist_root" != "$HOME" ] && [ -d "$persist_root/.pi" ] && [ ! -e "$PI_HOME" ] && [ ! -L "$PI_HOME" ]; then
+PI_SETTINGS_SRC="$DOTFILES_ROOT/agent/pi/settings.json"
+
+persist_root="$(detect_persist_root)"
+if [ -n "$persist_root" ] && [ ! -e "$PI_HOME" ] && [ ! -L "$PI_HOME" ]; then
 	ln -s "$persist_root/.pi" "$PI_HOME"
 	log "linked $PI_HOME -> $persist_root/.pi"
 fi
 
-preflight_manifest() {
-	local entry source
-	for entry in "$@"; do
-		source="$DOTFILES_ROOT/${entry%%|*}"
-		if [ ! -f "$source" ] || [ -L "$source" ]; then
-			die "$source: not a regular file in the checkout; nothing was linked"
-		fi
-	done
-}
-
 preflight_manifest ${MANIFEST_PI[@]+"${MANIFEST_PI[@]}"}
-
-ensure_real_directory() {
-	local dir="$1" backup
-	if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
-		backup="${dir}.backup.$(date +%Y%m%d%H%M%S)"
-		mv "$dir" "$backup"
-		log "backed up $dir -> $backup"
-	fi
-	mkdir -p "$dir"
-}
+if [ ! -f "$PI_SETTINGS_SRC" ] || [ -L "$PI_SETTINGS_SRC" ]; then
+	die "$PI_SETTINGS_SRC: not a regular file in the checkout; nothing was linked"
+fi
 
 ensure_real_directory "$PI_ROOT"
 chmod 700 "$PI_ROOT"
 ensure_real_directory "$PI_ROOT/skills/worklog/scripts"
-if [ -L "$PI_ROOT/WORKLOG.md" ]; then
-	rm -f "$PI_ROOT/WORKLOG.md"
-fi
 
 log "linking Pi config into $PI_ROOT"
 apply_manifest ${MANIFEST_PI[@]+"${MANIFEST_PI[@]}"}
+
+# Merge declarative settings into local ~/.pi/agent/settings.json while preserving
+# runtime changelog keys that pi updates automatically on upgrade.
+python3 - "$PI_SETTINGS_SRC" "$PI_ROOT/settings.json" <<'PY'
+import json, os, sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+RUNTIME_KEYS = ("lastChangelogVersion", "extensionChangelogVersions")
+
+with open(src_path, "r", encoding="utf-8") as fh:
+    desired = json.load(fh)
+
+existing = {}
+if os.path.exists(dst_path):
+    try:
+        with open(dst_path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    existing = parsed
+    except (OSError, json.JSONDecodeError):
+        existing = {}
+
+merged = dict(desired)
+for key in RUNTIME_KEYS:
+    if key in existing and key not in merged:
+        merged[key] = existing[key]
+
+if os.path.islink(dst_path):
+    os.unlink(dst_path)
+
+tmp = dst_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(merged, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, dst_path)
+PY
 
 if have pi && [ ! -d "$PI_ROOT/npm/node_modules" ]; then
 	log "installing declared Pi packages in $PI_ROOT"

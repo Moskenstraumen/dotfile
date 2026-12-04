@@ -35,10 +35,11 @@ MANIFEST_REMOTE=(
 )
 
 # Declarative leaves only; credentials, installed packages and runtime state stay local.
+# agent/pi/settings.json is merged by bootstrap/pi.sh instead of symlinked so pi's
+# runtime changelog version writes do not dirty the repository.
 MANIFEST_PI=(
 	"agent/AGENTS.md|$HOME/.pi/agent/AGENTS.md"
 	"agent/pi/models.json|$HOME/.pi/agent/models.json"
-	"agent/pi/settings.json|$HOME/.pi/agent/settings.json"
 	"agent/pi/starline.json|$HOME/.pi/agent/starline.json"
 	"agent/pi/web-search.json|$HOME/.pi/agent/web-search.json"
 	"agent/pi/extensions/list-models.ts|$HOME/.pi/agent/extensions/list-models.ts"
@@ -49,12 +50,11 @@ MANIFEST_PI=(
 	"agent/skills/worklog/scripts/lint_worklog.py|$HOME/.pi/agent/skills/worklog/scripts/lint_worklog.py"
 )
 
-# Declarative Gemini / Antigravity CLI leaves; credentials, conversations and runtime state stay local.
+# Declarative Gemini / Antigravity CLI leaves; credentials, conversations, mcp_config,
+# skills.json, and runtime state stay local.
 MANIFEST_GEMINI=(
 	"agent/AGENTS.md|$HOME/.gemini/config/AGENTS.md"
 	"agent/gemini/config/block-subagent.py|$HOME/.gemini/config/block-subagent.py"
-	"agent/gemini/config/mcp_config.json|$HOME/.gemini/config/mcp_config.json"
-	"agent/gemini/config/skills.json|$HOME/.gemini/config/skills.json"
 	"agent/gemini/antigravity-cli/settings.json|$HOME/.gemini/antigravity-cli/settings.json"
 	"agent/gemini/antigravity-cli/statusline.sh|$HOME/.gemini/antigravity-cli/statusline.sh"
 	"agent/gemini/antigravity-cli/title.sh|$HOME/.gemini/antigravity-cli/title.sh"

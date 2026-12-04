@@ -9,7 +9,7 @@ app_icon() {
     Brave*)                                echo "󰖟" ;;
     "Microsoft Edge")                      echo "󰇩" ;;
     Terminal)                              echo "" ;;
-    Rex | iTerm2 | Alacritty | WezTerm)    echo "󰆍" ;;
+    Orca | iTerm2 | Alacritty | WezTerm)   echo "󰆍" ;;
     kitty)                                 echo "" ;;
     Code | "Visual Studio Code"* | Cursor) echo "󰨞" ;;
     Zed)                                   echo "" ;;

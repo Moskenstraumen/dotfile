@@ -25,7 +25,6 @@
   "packages": [
     "npm:pi-web-access",
     "npm:@juicesharp/rpiv-ask-user-question",
-    "npm:@gotgenes/pi-permission-system",
     "npm:pi-tidy",
     "npm:pi-starline",
     "npm:pi-background"

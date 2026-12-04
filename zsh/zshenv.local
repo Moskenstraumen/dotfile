@@ -6,9 +6,63 @@
 # path_helper after zshenv, and it reorders PATH for every login shell, so a
 # prepend here comes back in the wrong position. ~/.zshrc sets PATH instead.
 
-# Set once per environment. proxy_on and proxy_off leave it alone.
-export no_proxy="localhost,127.0.0.1,::1,.basemind.com,.zyql.com,.stepfun-inc.com,.shaipower.com,.stepx.com,.ts.net,100.64.0.0/10"
-export NO_PROXY="$no_proxy"
+# Proxy and no_proxy for every zsh on macOS (interactive or not).
+# Kept separate from zshenv.remote so local and remote hosts can diverge cleanly.
+() {
+  local -a no_proxy_entries=(
+    # Loopback
+    localhost
+    127.0.0.1
+    ::1
+
+    # Private / Tailscale IP ranges
+    10.0.0.0/8
+    172.16.0.0/12
+    192.168.0.0/16
+    100.64.0.0/10
+
+    # Tailscale and internal domains
+    .ts.net
+    .basemind.com
+    .zyql.com
+    .stepfun-inc.com
+    .stepfun-inc.net
+    .shaipower.com
+    .stepx.com
+  )
+
+  export no_proxy="${(j:,:)no_proxy_entries}"
+  export NO_PROXY="$no_proxy"
+}
+
+unalias proxy_on proxy_off 2>/dev/null || true
+
+proxy_on() {
+  unset PROXY_DISABLED
+  export http_proxy='http://127.0.0.1:7890'
+  export https_proxy='http://127.0.0.1:7890'
+  export HTTP_PROXY='http://127.0.0.1:7890'
+  export HTTPS_PROXY='http://127.0.0.1:7890'
+  export all_proxy='socks5h://127.0.0.1:7890'
+  export ALL_PROXY='socks5h://127.0.0.1:7890'
+}
+
+proxy_off() {
+  export PROXY_DISABLED=1
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+}
+
+# Auto-enable local proxy on 127.0.0.1:7890 via zsh's built-in ztcp (no fork).
+() {
+  [[ -z "${PROXY_DISABLED:-}" ]] || return 0
+  [[ -z "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]] || return 0
+
+  local REPLY=""
+  if zmodload zsh/net/tcp 2>/dev/null && ztcp 127.0.0.1 7890 2>/dev/null; then
+    ztcp -c "$REPLY" 2>/dev/null || true
+    proxy_on
+  fi
+}
 
 # pi: request the 1 h prompt-cache tier (env-only switch; no settings key).
 export PI_CACHE_RETENTION=long

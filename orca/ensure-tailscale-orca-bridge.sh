@@ -12,10 +12,33 @@ TAILSCALED_BIN="${BIN_DIR}/tailscaled"
 TAILSCALE_BIN="${BIN_DIR}/tailscale"
 FORWARDER_BIN="${BIN_DIR}/ts-tcp-forward.py"
 
-TS_STATE="${STATE_DIR}/tailscaled.state"
 TS_SOCK="${STATE_DIR}/tailscaled.sock"
 TS_LOG="${STATE_DIR}/tailscaled.log"
 FWD_LOG="${STATE_DIR}/orca-mesh-forward.log"
+
+# Keep tailscaled.state on persistent storage when available (so node identity and
+# Tailscale IP survive container rebuilds, and atomic renames stay on persistent FS),
+# while keeping tailscaled.sock and logs on fast local rootfs.
+resolve_persist_root() {
+  if [[ -n "${DOTFILES_PERSIST_ROOT:-}" && -d "${DOTFILES_PERSIST_ROOT}" && "${DOTFILES_PERSIST_ROOT}" != "$HOME" ]]; then
+    printf '%s\n' "${DOTFILES_PERSIST_ROOT}"
+    return 0
+  fi
+  local script_real repo_root candidate
+  script_real="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+  repo_root="$(cd "$(dirname "${script_real}")/.." 2>/dev/null && pwd -P || true)"
+  candidate="$(cd "${repo_root}/../.." 2>/dev/null && pwd -P || true)"
+  if [[ -n "${candidate}" && "${candidate}" != "$HOME" ]] && { [[ -d "${candidate}/.tailscale" ]] || [[ -d "${candidate}/.pi" ]]; }; then
+    printf '%s\n' "${candidate}"
+  fi
+}
+
+PERSIST_ROOT="$(resolve_persist_root)"
+if [[ -n "${PERSIST_ROOT}" && -d "${PERSIST_ROOT}/.tailscale" ]]; then
+  TS_STATE="${PERSIST_ROOT}/.tailscale/tailscaled.state"
+else
+  TS_STATE="${STATE_DIR}/tailscaled.state"
+fi
 
 SOCKS_HOST="127.0.0.1"
 SOCKS_PORT="1055"
@@ -85,7 +108,12 @@ if [[ ! -r "${PEERS_FILE}" ]]; then
   exit 1
 fi
 
-self_ip="$("${CLEAN_ENV[@]}" "${TAILSCALE_BIN}" --socket="${TS_SOCK}" ip -4 2>/dev/null | head -n 1 || true)"
+self_ip=""
+for _ in $(seq 1 50); do
+  self_ip="$("${CLEAN_ENV[@]}" "${TAILSCALE_BIN}" --socket="${TS_SOCK}" ip -4 2>/dev/null | head -n 1 || true)"
+  [[ -n "${self_ip}" ]] && break
+  sleep 0.2
+done
 if [[ -z "${self_ip}" && -z "${SELF_NAME}" ]]; then
   echo "ERROR: could not determine self Tailscale IPv4; pass --self <name> or bring tailscale up" >&2
   exit 1

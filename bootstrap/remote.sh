@@ -92,6 +92,44 @@ install_nvim() {
 mkdir -p "$INSTALL_DIR" "$HOME/.local/share" "$HOME/.local/lib"
 export PATH="$INSTALL_DIR:$PATH"
 
+# Restore persisted remote binaries/state (sing-box, tailscale, lark-cli, agy)
+# when running in an ephemeral-HOME container with persistent storage.
+restore_persistent_remote_state() {
+	local persist_root
+	persist_root="$(detect_persist_root)"
+	[ -n "$persist_root" ] || return 0
+
+	# sing-box binaries & config (secrets stay on persistent storage, never in git)
+	[ -x "$persist_root/.sing-box/bin/sing-box" ] &&
+		ln -sfn "$persist_root/.sing-box/bin/sing-box" "$INSTALL_DIR/sing-box"
+	[ -x "$persist_root/.sing-box/bin/start-sing-box" ] &&
+		ln -sfn "$persist_root/.sing-box/bin/start-sing-box" "$INSTALL_DIR/start-sing-box"
+	if [ -f "$persist_root/.sing-box/config.json" ]; then
+		mkdir -p "$HOME/.config/sing-box"
+		chmod 700 "$HOME/.config/sing-box"
+		ln -sfn "$persist_root/.sing-box/config.json" "$HOME/.config/sing-box/config.json"
+	fi
+
+	# tailscale binaries (tailscaled.state stays directly on persistent storage;
+	# tailscaled.sock and logs stay on local rootfs)
+	[ -x "$persist_root/.tailscale/bin/tailscale" ] &&
+		ln -sfn "$persist_root/.tailscale/bin/tailscale" "$INSTALL_DIR/tailscale"
+	[ -x "$persist_root/.tailscale/bin/tailscaled" ] &&
+		ln -sfn "$persist_root/.tailscale/bin/tailscaled" "$INSTALL_DIR/tailscaled"
+
+	# lark-cli config & encrypted credentials (master.key + *.enc live under .local/share/lark-cli)
+	link_persist_dir "$persist_root/.lark-cli" "$HOME/.lark-cli"
+	link_persist_dir "$persist_root/.local/share/lark-cli" "$HOME/.local/share/lark-cli"
+	[ -x "$persist_root/.local/bin/lark-cli" ] &&
+		ln -sfn "$persist_root/.local/bin/lark-cli" "$INSTALL_DIR/lark-cli"
+
+	# agy binary
+	[ -x "$persist_root/.gemini/bin/agy" ] &&
+		ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"
+}
+
+restore_persistent_remote_state
+
 # "No root" is what this profile is built for, but it is not a given either
 # way: a DSW/devbox container often runs as root, and a cluster login node
 # never does. Try the package manager, then fall back to a static build that
@@ -182,13 +220,6 @@ if ! have pi; then
 	fi
 fi
 bash "$DOTFILES_ROOT/bootstrap/pi.sh" || failed+=(pi-config)
-
-# Relink persistent $persist_root/.gemini/bin/agy into $INSTALL_DIR before checking
-# `have agy` when /root was wiped across container restarts.
-persist_root="$(detect_persist_root)"
-if [ -n "$persist_root" ] && [ -x "$persist_root/.gemini/bin/agy" ]; then
-	ln -sfn "$persist_root/.gemini/bin/agy" "$INSTALL_DIR/agy"
-fi
 
 if ! have agy; then
 	install_agy() {

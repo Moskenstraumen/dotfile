@@ -94,16 +94,41 @@ ensure_real_directory() {
 	mkdir -p "$dir"
 }
 
-# Return the persistent filesystem root above $DOTFILES_ROOT on remote Linux boxes
-# (e.g. /mnt/cpfs/xuyucheng-fileset when dotfile lives under <root>/projects/dotfile),
-# or empty on macOS / when no persistent .pi directory exists there.
+# Return the persistent storage root for ephemeral-HOME remote containers
+# (e.g. /mnt/cpfs/xuyucheng-fileset on ali). Honors explicit DOTFILES_PERSIST_ROOT;
+# otherwise falls back to $DOTFILES_ROOT/../.. on non-macOS boxes where that
+# parent differs from $HOME and already contains a .pi sentinel directory.
 detect_persist_root() {
+	if [ -n "${DOTFILES_PERSIST_ROOT:-}" ]; then
+		if [ -d "$DOTFILES_PERSIST_ROOT" ] && [ "$DOTFILES_PERSIST_ROOT" != "$HOME" ]; then
+			printf '%s\n' "$DOTFILES_PERSIST_ROOT"
+		fi
+		return 0
+	fi
 	local root
 	[ "$(uname -s)" != Darwin ] || return 0
 	root="$(cd "$DOTFILES_ROOT/../.." 2>/dev/null && pwd -P || true)"
 	if [ -n "$root" ] && [ "$root" != "$HOME" ] && [ -d "$root/.pi" ]; then
 		printf '%s\n' "$root"
 	fi
+}
+
+# Link a persisted directory $1 into $2 (backing up any conflicting non-symlink target).
+link_persist_dir() {
+	local src="$1" dst="$2" backup
+	[ -d "$src" ] || return 0
+	mkdir -p "$(dirname "$dst")"
+	if [ -L "$dst" ]; then
+		ln -sfn "$src" "$dst"
+		return 0
+	fi
+	if [ -e "$dst" ]; then
+		backup="${dst}.backup.$(date +%Y%m%d%H%M%S)"
+		mv "$dst" "$backup"
+		log "backed up $dst -> $backup"
+	fi
+	ln -s "$src" "$dst"
+	log "linked $dst -> $src"
 }
 
 # Link every "source|target" entry passed in. Relative sources resolve

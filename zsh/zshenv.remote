@@ -13,6 +13,7 @@ export NVM_DIR="$HOME/.nvm"
 # default node on PATH through the ~/.nvm/current symlink instead; the
 # bootstrap repoints it whenever it changes the default.
 [[ -d $NVM_DIR/current/bin ]] && path=("$NVM_DIR/current/bin" $path)
+export PATH
 
 # Proxy and no_proxy for every zsh on remote hosts (interactive or not).
 # Kept separate from zshenv.local so local and remote hosts can diverge cleanly.

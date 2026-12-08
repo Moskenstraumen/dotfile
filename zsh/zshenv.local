@@ -4,7 +4,9 @@
 #
 # PATH deliberately stays out of this file. On macOS /etc/zprofile runs
 # path_helper after zshenv, and it reorders PATH for every login shell, so a
-# prepend here comes back in the wrong position. ~/.zshrc sets PATH instead.
+# prepend here comes back in the wrong position. ~/.zprofile sets PATH instead.
+
+export NVM_DIR="$HOME/.nvm"
 
 # Proxy and no_proxy for every zsh on macOS (interactive or not).
 # Kept separate from zshenv.remote so local and remote hosts can diverge cleanly.

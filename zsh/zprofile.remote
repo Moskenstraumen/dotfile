@@ -1,0 +1,5 @@
+# Login shells run /etc/zsh/zprofile after ~/.zshenv; container scripts like
+# /etc/profile.d/ssh-init.sh can overwrite PATH before ~/.zshrc runs. Re-source
+# ~/.zshenv idempotently so all login shells keep user bins and env ahead of
+# system paths, whether interactive or not.
+[[ -r "$HOME/.zshenv" ]] && source "$HOME/.zshenv"

@@ -1,0 +1,8 @@
+# Login PATH belongs here: macOS /etc/zprofile runs path_helper after
+# ~/.zshenv and reorders PATH, so user bins must be prepended afterwards.
+[[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
+
+typeset -U path PATH
+[[ -d "$HOME/.local/bin" ]] && path=("$HOME/.local/bin" $path)
+[[ -d "$NVM_DIR/current/bin" ]] && path=("$NVM_DIR/current/bin" $path)
+export PATH

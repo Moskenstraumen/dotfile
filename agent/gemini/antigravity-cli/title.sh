@@ -41,7 +41,8 @@ def lookup_summary_title(conv_id: str, transcript_path: str) -> str:
         seen.add(db_path)
         con = None
         try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.1)
+            con = sqlite3.connect(db_path, timeout=0.1)
+            con.execute("PRAGMA query_only = ON;")
             row = con.execute(
                 "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
                 (conv_id,),

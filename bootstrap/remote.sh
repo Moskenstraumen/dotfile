@@ -92,7 +92,7 @@ install_nvim() {
 mkdir -p "$INSTALL_DIR" "$HOME/.local/share" "$HOME/.local/lib"
 export PATH="$INSTALL_DIR:$PATH"
 
-# Restore persisted remote binaries/state (sing-box, tailscale, lark-cli, agy)
+# Restore persisted remote binaries/state (sing-box, lark-cli, agy)
 # when running in an ephemeral-HOME container with persistent storage.
 restore_persistent_remote_state() {
 	local persist_root
@@ -109,13 +109,6 @@ restore_persistent_remote_state() {
 		chmod 700 "$HOME/.config/sing-box"
 		ln -sfn "$persist_root/.sing-box/config.json" "$HOME/.config/sing-box/config.json"
 	fi
-
-	# tailscale binaries (tailscaled.state stays directly on persistent storage;
-	# tailscaled.sock and logs stay on local rootfs)
-	[ -x "$persist_root/.tailscale/bin/tailscale" ] &&
-		ln -sfn "$persist_root/.tailscale/bin/tailscale" "$INSTALL_DIR/tailscale"
-	[ -x "$persist_root/.tailscale/bin/tailscaled" ] &&
-		ln -sfn "$persist_root/.tailscale/bin/tailscaled" "$INSTALL_DIR/tailscaled"
 
 	# lark-cli config & encrypted credentials (master.key + *.enc live under .local/share/lark-cli)
 	link_persist_dir "$persist_root/.lark-cli" "$HOME/.lark-cli"

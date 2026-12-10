@@ -10,7 +10,7 @@ BLOCKED_TOOLS = {"invoke_subagent", "define_subagent"}
 DENY_REASON = (
     "Native subagents are disabled in agy sessions. "
     "Handle simple local reads/checks directly, or dispatch parallel, isolated, multi-turn, "
-    "or cross-host work via Orca orchestration with --agent pi --model gw/gpt-6.1-sol --effort high."
+    "or cross-host work via rexian (defaults to pi with modelproxy/gpt-6.1-sol-coding and high effort)."
 )
 
 

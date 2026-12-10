@@ -1,6 +1,9 @@
 {
-  "model": "Gemini 4 Carbon (High)",
+  "allowNonWorkspaceAccess": true,
+  "model": "Gemini 4 Neon (XHigh)",
+  "pickerGrouping": "grouped",
   "queuedMessages": "send-immediately",
+  "seasonalThemesOptIn": "winter-2026",
   "showFeedbackSurvey": false,
   "statusLine": {
     "type": "command",
@@ -19,6 +22,8 @@
     "/mnt/cpfs/xuyucheng-fileset",
     "/mnt/cpfs/cache/xuyucheng",
     "/mnt/data/xuyucheng",
-    "/data/projects"
+    "/data/projects",
+    "/data/projects/steptron",
+    "/mnt/cpfs/xuyucheng-fileset/projects/steptron"
   ]
 }

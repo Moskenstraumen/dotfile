@@ -35,7 +35,6 @@ bootstrap/
   gemini.sh            Gemini / Antigravity CLI config linking
   Brewfile             macOS packages, casks, and global npm CLIs
 zsh/                   zshenv (per-host proxy/no_proxy), zshrc, and common/local/remote aliases
-orca/                  Tailscale mesh peer table, multi-target TCP forwarder, and bridge script
 nvim/                  LazyVim config and lazy-lock.json
 starship.toml          shell prompt
 yabai/ skhd/ sketchybar/ karabiner/   macOS window management and status bar
@@ -63,6 +62,6 @@ agent/
   `~/.pi/agent/` and `~/.gemini/config/`, so Antigravity (`agy`) and Pi share
   the same global instructions and `worklog` skill (`SKILL.md`, `INDEX.md`,
   `scripts/lint_worklog.py`, `scripts/plot_dynamics.py`).
-- Parallel, isolated worktree, or cross-host (`ali`, `stepmind`) delegation runs
-  through native Orca orchestration (`orca orchestration worker-start` with
-  `--on <host>`), while native `agy` subagents are blocked by `block-subagent.py`.
+- Parallel, isolated worktree, or cross-host (`ali`, `stepmind`, `mac`) delegation runs
+  through `rexian` (defaulting to `pi` with `modelproxy/gpt-6.1-sol-coding` and `high`
+  effort), while native `agy` subagents are blocked by `block-subagent.py`.

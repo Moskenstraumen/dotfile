@@ -30,9 +30,6 @@ MANIFEST_REMOTE=(
 	"zsh/zprofile.remote|$HOME/.zprofile"
 	"zsh/alias.common.zsh|$HOME/.config/zsh/alias.common.zsh"
 	"zsh/alias.remote.zsh|$HOME/.config/zsh/alias.remote.zsh"
-	"orca/peers.conf|$HOME/.config/orca/peers.conf"
-	"orca/ts-tcp-forward.py|$HOME/.local/bin/ts-tcp-forward.py"
-	"orca/ensure-tailscale-orca-bridge.sh|$HOME/.local/bin/ensure-tailscale-orca-bridge.sh"
 	"nvim|$HOME/.config/nvim"
 )
 

@@ -1,64 +1,118 @@
-#!/usr/bin/env bash
-# Terminal window title: conversation title + [active background tasks].
-# Falls back to conversation_summaries.db when agy omits conversation_title for new conversations,
-# then to directory basename before the conversation gets a title.
-set -euo pipefail
+#!/usr/bin/env python3
+"""Terminal window title for Antigravity CLI (agy).
 
-PAYLOAD="$(cat)"
+Prints the conversation title (falling back to conversation_summaries.db when agy
+omits conversation_title for new conversations, then to directory basename) plus
+[active] when background tasks or running subagents are active.
+"""
 
-{
-  IFS= read -r TITLE
-  IFS= read -r CONV_ID
-  IFS= read -r TRANSCRIPT_PATH
-  IFS= read -r CWD
-  IFS= read -r ACTIVE
-} < <(
-  printf '%s' "$PAYLOAD" | jq -r '
-    ((.conversation_title // "") | gsub("[\\r\\n\\t]+"; " ") | sub("^ +"; "") | sub(" +$"; "")),
-    (.conversation_id // .session_id // ""),
-    (.transcript_path // ""),
-    (.workspace.current_dir // .cwd // ""),
-    ((.task_count // 0) + (if (.subagents | type) == "array" then ([.subagents[] | select(.status == "running")] | length) else 0 end))
-  ' 2>/dev/null || printf '\n\n\n\n0\n'
-)
+from __future__ import annotations
 
-if [ -z "$TITLE" ] && [[ "$CONV_ID" =~ ^[0-9a-fA-F-]+$ ]] && command -v sqlite3 >/dev/null 2>&1; then
-  CANDIDATE_DBS=()
-  if [[ "$TRANSCRIPT_PATH" == */brain/* ]]; then
-    CANDIDATE_DBS+=("${TRANSCRIPT_PATH%%/brain/*}/conversation_summaries.db")
-  fi
-  CANDIDATE_DBS+=(
-    "${HOME}/.gemini/antigravity-cli/conversation_summaries.db"
-    "${HOME}/.gemini/antigravity/conversation_summaries.db"
-  )
-  for SUMMARY_DB in "${CANDIDATE_DBS[@]}"; do
-    [ -r "$SUMMARY_DB" ] || continue
-    DB_TITLE="$(
-      sqlite3 -cmd '.timeout 100' -cmd 'PRAGMA query_only=ON;' "$SUMMARY_DB" \
-        "SELECT title FROM conversation_summaries WHERE conversation_id = '${CONV_ID}' LIMIT 1;" \
-        2>/dev/null || true
-    )"
-    if [ -n "$DB_TITLE" ]; then
-      TITLE="$(printf '%s' "$DB_TITLE" | tr '\r\n\t' '   ' | sed -E 's/  +/ /g; s/^ +//; s/ +$//')"
-      break
-    fi
-  done
-fi
+import json
+import os
+import re
+import sqlite3
+import sys
 
-if [ -n "$TITLE" ]; then
-  LABEL="$TITLE"
-elif [ -z "$CWD" ]; then
-  LABEL="agy"
-elif [ "$CWD" = "$HOME" ]; then
-  LABEL="~"
-elif [ "$CWD" = "/" ]; then
-  LABEL="/"
-else
-  LABEL="$(basename "$CWD")"
-fi
+CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]+$")
 
-if [ "${ACTIVE:-0}" -gt 0 ]; then
-  printf '%s [%s]\n' "$LABEL" "$ACTIVE"
-else
-  printf '%s\n' "$LABEL"
-fi
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def lookup_summary_title(conv_id: str, transcript_path: str) -> str:
+    if not conv_id or not CONV_ID_RE.fullmatch(conv_id):
+        return ""
+    home = os.path.expanduser("~")
+    candidates: list[str] = []
+    if "/brain/" in transcript_path:
+        candidates.append(transcript_path.split("/brain/", 1)[0] + "/conversation_summaries.db")
+    candidates.extend(
+        [
+            os.path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db"),
+            os.path.join(home, ".gemini", "antigravity", "conversation_summaries.db"),
+        ]
+    )
+    seen: set[str] = set()
+    for db_path in candidates:
+        if db_path in seen or not os.path.isfile(db_path):
+            continue
+        seen.add(db_path)
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.1)
+            row = con.execute(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            if row and row[0]:
+                cleaned = normalize(str(row[0]))
+                if cleaned:
+                    return cleaned
+        except Exception:
+            continue
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+    return ""
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    title = normalize(str(payload.get("conversation_title") or ""))
+    conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "")
+    transcript_path = str(payload.get("transcript_path") or "")
+
+    workspace = payload.get("workspace")
+    cwd = ""
+    if isinstance(workspace, dict) and workspace.get("current_dir"):
+        cwd = str(workspace["current_dir"])
+    elif payload.get("cwd"):
+        cwd = str(payload["cwd"])
+
+    active = 0
+    try:
+        active += int(payload.get("task_count") or 0)
+    except (TypeError, ValueError):
+        pass
+    subagents = payload.get("subagents")
+    if isinstance(subagents, list):
+        active += sum(
+            1 for item in subagents if isinstance(item, dict) and item.get("status") == "running"
+        )
+
+    if not title:
+        title = lookup_summary_title(conv_id, transcript_path)
+
+    home = os.path.expanduser("~")
+    if title:
+        label = title
+    elif not cwd:
+        label = "agy"
+    elif cwd.rstrip("/") == home.rstrip("/"):
+        label = "~"
+    elif cwd == "/":
+        label = "/"
+    else:
+        label = os.path.basename(cwd.rstrip("/")) or cwd
+
+    if active > 0:
+        print(f"{label} [{active}]")
+    else:
+        print(label)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -91,13 +91,9 @@ data["inject-memory"] = {
     "enabled": True,
     "SessionStart": [
         {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": "python3 ~/.gemini/config/inject-memory.py",
-                    "timeout": 10,
-                }
-            ],
+            "type": "command",
+            "command": "python3 ~/.gemini/config/inject-memory.py",
+            "timeout": 10,
         }
     ],
 }

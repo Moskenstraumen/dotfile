@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""Collect incremental agy and pi session digests across stepmind, ali, and mac for dream."""
+
+import argparse
+import base64
+import concurrent.futures
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+CST = timezone(timedelta(hours=8))
+DEFAULT_HOSTS = ("stepmind", "ali", "mac")
+MEMORY_DIR = Path.home() / ".gemini/memory"
+STATE_PATH = MEMORY_DIR / ".dream_state.json"
+LEGACY_LAST_DREAM = MEMORY_DIR / ".last_dream"
+_SIBLING_REXIAN = Path(__file__).resolve().parents[2] / "rexian/scripts/rexian"
+REXIAN_BIN = _SIBLING_REXIAN if _SIBLING_REXIAN.is_file() else Path.home() / ".gemini/config/skills/rexian/scripts/rexian"
+_SIBLING_MEMORY_SYNC = Path(__file__).resolve().parents[2] / "memory/scripts/memory-sync"
+MEMORY_SYNC_BIN = _SIBLING_MEMORY_SYNC if _SIBLING_MEMORY_SYNC.is_file() else Path.home() / ".gemini/config/skills/memory/scripts/memory-sync"
+
+# Remote/local extractor code executed on each host; stdlib only (Python 3.8+).
+REMOTE_EXTRACTOR_SRC = r'''
+import json, os, re, socket, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+CST = timezone(timedelta(hours=8))
+OPS_PREFIXES = ("[dream-auto]", "[worklog-auto]")
+SECRET_PATTERNS = [
+    (re.compile(r"Bearer\s+[A-Za-z0-9._\-]{16,}"), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "gh_[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA[REDACTED]"),
+    (re.compile(r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY))\s*=\s*['\"]?[^\s'\"]{8,}['\"]?"), r"\1=[REDACTED]"),
+]
+
+def strip_agy_envelope(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.S)
+    s = re.sub(r"</?USER_REQUEST>", "", s)
+    return s.strip()
+
+def scrub(text: str, limit: int) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = strip_agy_envelope(text)
+    for pat, repl in SECRET_PATTERNS:
+        s = pat.sub(repl, s)
+    if len(s) > limit:
+        s = s[:limit].rstrip() + " ...[truncated]"
+    return s
+
+def parse_iso_epoch(val) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return val / 1000.0 if val > 1e12 else float(val)
+    if not isinstance(val, str) or not val.strip():
+        return 0.0
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+def epoch_to_cst(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=CST).isoformat(timespec="seconds")
+
+def extract_pi_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                t = item.get("text")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t.strip())
+        return "\n".join(parts)
+    return ""
+
+def load_child_sessions(home: Path) -> set:
+    p = home / ".gemini/memory/.child_sessions"
+    if not p.is_file():
+        return set()
+    try:
+        return {line.strip() for line in p.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()}
+    except Exception:
+        return set()
+
+def extract_agy(home: Path, cutoff: float, ignored: set, child_ids: set, include_ops: bool, counts: dict, max_turns: int):
+    brain = home / ".gemini/antigravity-cli/brain"
+    if not brain.is_dir():
+        return []
+    candidates = {}
+    for entry in brain.iterdir():
+        if not entry.is_dir():
+            continue
+        for rel in (".system_generated/logs/transcript.jsonl", "transcript.jsonl"):
+            p = entry / rel
+            if p.is_file():
+                candidates[entry.name] = p
+                break
+
+    sessions = []
+    for sid, path in candidates.items():
+        counts["agy_scanned"] += 1
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime <= cutoff:
+            continue
+        if sid in ignored:
+            counts["skipped_ignored"] += 1
+            continue
+
+        all_user_count = 0
+        first_user_text = ""
+        first_ts = 0.0
+        recent_turns = []
+        completed_assistant = 0
+        has_memory_inject = False
+
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    t = obj.get("type")
+                    ts = parse_iso_epoch(obj.get("created_at"))
+                    if ts and (first_ts == 0.0 or ts < first_ts):
+                        first_ts = ts
+                    if t == "SYSTEM_MESSAGE":
+                        content = obj.get("content")
+                        if isinstance(content, str) and "Operational memory from ~/.gemini/memory/MEMORY.md" in content:
+                            has_memory_inject = True
+                    elif t == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
+                        text = strip_agy_envelope(obj.get("content") if isinstance(obj.get("content"), str) else "")
+                        if not text:
+                            continue
+                        all_user_count += 1
+                        if not first_user_text:
+                            first_user_text = text
+                        if ts == 0.0 or ts >= cutoff:
+                            recent_turns.append({
+                                "role": "user",
+                                "at": epoch_to_cst(ts) if ts else epoch_to_cst(st.st_mtime),
+                                "text": scrub(text, 1500),
+                            })
+                    elif t == "PLANNER_RESPONSE" and obj.get("status") == "DONE" and not obj.get("tool_calls"):
+                        text = obj.get("content") if isinstance(obj.get("content"), str) else ""
+                        if not text.strip():
+                            continue
+                        if ts == 0.0 or ts >= cutoff:
+                            completed_assistant += 1
+                            recent_turns.append({
+                                "role": "assistant",
+                                "at": epoch_to_cst(ts) if ts else epoch_to_cst(st.st_mtime),
+                                "text": scrub(text, 2500),
+                            })
+        except OSError:
+            continue
+
+        if not include_ops and any(first_user_text.startswith(pfx) for pfx in OPS_PREFIXES):
+            counts["skipped_ops"] += 1
+            continue
+
+        total_chars = sum(len(item["text"]) for item in recent_turns)
+        if completed_assistant == 0 or total_chars < 60:
+            counts["skipped_trivial"] += 1
+            continue
+
+        resumed = bool(first_ts and first_ts < cutoff - 60)
+        if len(recent_turns) > max_turns:
+            recent_turns = recent_turns[-max_turns:]
+
+        is_child = sid in child_ids
+        sessions.append({
+            "harness": "agy",
+            "session_id": sid,
+            "mtime_epoch": st.st_mtime,
+            "mtime_iso": epoch_to_cst(st.st_mtime),
+            "resumed": resumed,
+            "is_child_worker": is_child,
+            "has_memory_inject": has_memory_inject,
+            "topic_hint": scrub(first_user_text, 240),
+            "user_turns_total": all_user_count,
+            "assistant_turns_recent": completed_assistant,
+            "turns": recent_turns,
+        })
+        counts["agy_kept"] += 1
+    return sessions
+
+def extract_pi(home: Path, cutoff: float, ignored: set, include_ops: bool, counts: dict, max_turns: int):
+    root = home / ".pi/agent/sessions"
+    if not root.is_dir():
+        return []
+    sessions = []
+    for path in root.rglob("*.jsonl"):
+        if not path.is_file():
+            continue
+        counts["pi_scanned"] += 1
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime <= cutoff:
+            continue
+
+        sid = path.stem
+        cwd = ""
+        first_ts = 0.0
+        all_user_count = 0
+        first_user_text = ""
+        recent_turns = []
+        completed_assistant = 0
+        valid_session = False
+
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    t = obj.get("type")
+                    if idx == 0:
+                        if t != "session":
+                            break
+                        valid_session = True
+                        sid = str(obj.get("id") or sid)
+                        cwd = str(obj.get("cwd") or "")
+                        first_ts = parse_iso_epoch(obj.get("timestamp"))
+                        if sid in ignored:
+                            counts["skipped_ignored"] += 1
+                            valid_session = False
+                            break
+                        continue
+                    if t != "message":
+                        continue
+                    msg = obj.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    role = msg.get("role")
+                    ts = parse_iso_epoch(obj.get("timestamp")) or parse_iso_epoch(msg.get("timestamp"))
+                    if role == "user":
+                        text = extract_pi_text(msg.get("content"))
+                        if not text.strip():
+                            continue
+                        all_user_count += 1
+                        if not first_user_text:
+                            first_user_text = text.strip()
+                        if ts == 0.0 or ts >= cutoff:
+                            recent_turns.append({
+                                "role": "user",
+                                "at": epoch_to_cst(ts) if ts else epoch_to_cst(st.st_mtime),
+                                "text": scrub(text, 1500),
+                            })
+                    elif role == "assistant" and msg.get("stopReason") == "stop":
+                        text = extract_pi_text(msg.get("content"))
+                        if not text.strip():
+                            continue
+                        if ts == 0.0 or ts >= cutoff:
+                            completed_assistant += 1
+                            recent_turns.append({
+                                "role": "assistant",
+                                "at": epoch_to_cst(ts) if ts else epoch_to_cst(st.st_mtime),
+                                "text": scrub(text, 2500),
+                            })
+        except OSError:
+            continue
+
+        if not valid_session:
+            continue
+        if not include_ops and any(first_user_text.startswith(pfx) for pfx in OPS_PREFIXES):
+            counts["skipped_ops"] += 1
+            continue
+
+        total_chars = sum(len(item["text"]) for item in recent_turns)
+        if completed_assistant == 0 or total_chars < 60:
+            counts["skipped_trivial"] += 1
+            continue
+
+        resumed = bool(first_ts and first_ts < cutoff - 60)
+        if len(recent_turns) > max_turns:
+            recent_turns = recent_turns[-max_turns:]
+
+        sessions.append({
+            "harness": "pi",
+            "session_id": sid,
+            "cwd": cwd,
+            "mtime_epoch": st.st_mtime,
+            "mtime_iso": epoch_to_cst(st.st_mtime),
+            "resumed": resumed,
+            "is_child_worker": all_user_count <= 1,
+            "topic_hint": scrub(first_user_text, 240),
+            "user_turns_total": all_user_count,
+            "assistant_turns_recent": completed_assistant,
+            "turns": recent_turns,
+        })
+        counts["pi_kept"] += 1
+    return sessions
+
+def run_probe(req: dict) -> dict:
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    home = Path.home()
+    cutoff = float(req["cutoff_epoch"])
+    ignored = set(req.get("ignored_sessions") or [])
+    include_ops = bool(req.get("include_ops", False))
+    max_turns = int(req.get("max_turns_per_session", 16))
+    max_sessions = int(req.get("max_sessions_per_host", 40))
+
+    counts = {
+        "agy_scanned": 0,
+        "agy_kept": 0,
+        "pi_scanned": 0,
+        "pi_kept": 0,
+        "skipped_ops": 0,
+        "skipped_ignored": 0,
+        "skipped_trivial": 0,
+    }
+    child_ids = load_child_sessions(home)
+    sessions = []
+    sessions.extend(extract_agy(home, cutoff, ignored, child_ids, include_ops, counts, max_turns))
+    sessions.extend(extract_pi(home, cutoff, ignored, include_ops, counts, max_turns))
+    # Prioritize main interactive sessions over single-shot delegated workers when capping per host.
+    sessions.sort(key=lambda s: (0 if not s["is_child_worker"] else 1, -s["mtime_epoch"]))
+    truncated_sessions = 0
+    if len(sessions) > max_sessions:
+        truncated_sessions = len(sessions) - max_sessions
+        sessions = sessions[:max_sessions]
+    sessions.sort(key=lambda s: s["mtime_epoch"], reverse=True)
+    for s in sessions:
+        s["host"] = req["host"]
+
+    return {
+        "host": req["host"],
+        "hostname": socket.gethostname(),
+        "status": "ok",
+        "collected_at_epoch": now_epoch,
+        "collected_at_iso": epoch_to_cst(now_epoch),
+        "cutoff_epoch": cutoff,
+        "cutoff_iso": epoch_to_cst(cutoff),
+        "counts": counts,
+        "truncated_sessions": truncated_sessions,
+        "sessions": sessions,
+    }
+
+if __name__ == "__main__":
+    req = json.loads(sys.argv[1])
+    print(json.dumps(run_probe(req), ensure_ascii=False))
+'''
+
+
+def now_cst() -> datetime:
+    return datetime.now(CST)
+
+
+def parse_iso_epoch(val: str) -> float:
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def load_state() -> dict:
+    if STATE_PATH.is_file():
+        try:
+            data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("version", 1)
+                data.setdefault("hosts", {})
+                data.setdefault("ignored_sessions", [])
+                return data
+        except Exception:
+            pass
+
+    default_epoch = (now_cst() - timedelta(days=7)).timestamp()
+    default_iso = datetime.fromtimestamp(default_epoch, tz=CST).isoformat(timespec="seconds")
+    if LEGACY_LAST_DREAM.is_file():
+        raw = LEGACY_LAST_DREAM.read_text(encoding="utf-8").strip()
+        if raw:
+            try:
+                default_epoch = parse_iso_epoch(raw)
+                default_iso = datetime.fromtimestamp(default_epoch, tz=CST).isoformat(timespec="seconds")
+            except Exception:
+                pass
+    return {
+        "version": 1,
+        "hosts": {
+            h: {"last_cutoff_epoch": default_epoch, "last_cutoff_iso": default_iso}
+            for h in DEFAULT_HOSTS
+        },
+        "ignored_sessions": [],
+    }
+
+
+def save_state(state: dict) -> None:
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_name(f".dream_state.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
+
+
+def detect_self_host() -> str:
+    override = os.environ.get("REXIAN_SELF_HOST", "").strip()
+    if override:
+        return override
+    if sys.platform == "darwin":
+        return "mac"
+    if Path("/mnt/cpfs/xuyucheng-fileset").is_dir():
+        return "ali"
+    if Path("/data/projects").is_dir():
+        return "stepmind"
+    return "local"
+
+
+def probe_host(host: str, req: dict, timeout_sec: int) -> dict:
+    self_host = detect_self_host()
+    if host == self_host or host == "local":
+        ns: dict = {}
+        exec(compile(REMOTE_EXTRACTOR_SRC, "<dream_extractor>", "exec"), ns)
+        return ns["run_probe"](req)
+
+    if not REXIAN_BIN.is_file():
+        return {"host": host, "status": "unreachable", "error": f"rexian not found at {REXIAN_BIN}", "sessions": []}
+
+    code_b64 = base64.b64encode(REMOTE_EXTRACTOR_SRC.encode("utf-8")).decode("ascii")
+    req_b64 = base64.b64encode(json.dumps(req, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    remote_cmd = (
+        "python3 -c 'import base64,json,sys;"
+        "src=base64.b64decode(sys.argv[1]).decode(\"utf-8\");"
+        "req=json.loads(base64.b64decode(sys.argv[2]).decode(\"utf-8\"));"
+        "ns={};exec(compile(src,\"<probe>\",\"exec\"),ns);"
+        "print(json.dumps(ns[\"run_probe\"](req),ensure_ascii=False))' "
+        f"{code_b64} {req_b64}"
+    )
+    cmd = [
+        str(REXIAN_BIN),
+        "--host",
+        host,
+        "--cwd",
+        "/tmp",
+        "--timeout",
+        str(timeout_sec),
+        "--max-bytes",
+        "4194304",
+        "--raw",
+        "--exec",
+        remote_cmd,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec + 25, check=False)
+    except subprocess.TimeoutExpired:
+        return {"host": host, "status": "unreachable", "error": f"probe timed out after {timeout_sec}s", "sessions": []}
+    except OSError as exc:
+        return {"host": host, "status": "unreachable", "error": str(exc), "sessions": []}
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        return {"host": host, "status": "unreachable", "error": err[:400], "sessions": []}
+
+    raw_out = res.stdout.strip()
+    try:
+        return json.loads(raw_out)
+    except Exception as exc:
+        # Handle any trailing login noise by scanning from the last JSON line.
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    return json.loads(line)
+                except Exception:
+                    pass
+        return {"host": host, "status": "error", "error": f"invalid JSON from {host}: {exc}", "sessions": []}
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    if os.environ.get("REXIAN_CHILD") == "1":
+        print("[dream-gather] forbidden inside REXIAN_CHILD=1 worker", file=sys.stderr)
+        return 1
+
+    state = load_state()
+    hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
+    now_dt = now_cst()
+    now_epoch = now_dt.timestamp()
+    default_cutoff = (now_dt - timedelta(days=7)).timestamp()
+    ignored = list(state.get("ignored_sessions") or [])
+    self_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if self_conv and self_conv not in ignored:
+        ignored.append(self_conv)
+
+    requests_by_host: dict[str, dict] = {}
+    for host in hosts:
+        if args.since_hours is not None:
+            cutoff_epoch = now_epoch - float(args.since_hours) * 3600.0
+        else:
+            host_state = state.get("hosts", {}).get(host) or {}
+            cutoff_epoch = float(host_state.get("last_cutoff_epoch") or default_cutoff)
+        requests_by_host[host] = {
+            "host": host,
+            "cutoff_epoch": cutoff_epoch,
+            "ignored_sessions": ignored,
+            "include_ops": bool(args.include_ops),
+            "max_turns_per_session": args.max_turns,
+            "max_sessions_per_host": args.max_sessions,
+        }
+
+    host_results: dict[str, dict] = {}
+    all_sessions: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(hosts))) as pool:
+        futs = {pool.submit(probe_host, h, requests_by_host[h], args.timeout): h for h in hosts}
+        for fut in concurrent.futures.as_completed(futs):
+            h = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:
+                res = {"host": h, "status": "error", "error": str(exc), "sessions": []}
+            sessions = res.pop("sessions", [])
+            host_results[h] = res
+            all_sessions.extend(sessions)
+
+    all_sessions.sort(key=lambda s: float(s.get("mtime_epoch") or 0.0), reverse=True)
+
+    stamp = now_dt.strftime("%Y%m%d-%H%M%S")
+    out_path = Path(args.output) if args.output else Path(f"/tmp/dream-gather-{stamp}.json")
+    bundle = {
+        "version": 1,
+        "prepared_at_iso": now_dt.isoformat(timespec="seconds"),
+        "prepared_at_epoch": now_epoch,
+        "readonly": bool(args.readonly),
+        "hosts": host_results,
+        "total_sessions": len(all_sessions),
+        "sessions": all_sessions,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    tmp_out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_out, out_path)
+
+    summary = {
+        "bundle": str(out_path),
+        "prepared_at": bundle["prepared_at_iso"],
+        "readonly": bundle["readonly"],
+        "total_sessions": bundle["total_sessions"],
+        "hosts": {
+            h: {
+                "status": r.get("status"),
+                "agy_kept": (r.get("counts") or {}).get("agy_kept", 0),
+                "pi_kept": (r.get("counts") or {}).get("pi_kept", 0),
+                "error": r.get("error", ""),
+            }
+            for h, r in host_results.items()
+        },
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    bundle = json.loads(Path(args.bundle).read_text(encoding="utf-8"))
+    print(f"# Session Digest ({bundle.get('prepared_at_iso')})")
+    print(f"Total sessions: {bundle.get('total_sessions', 0)}")
+    print()
+    print("## Host status")
+    for h, info in (bundle.get("hosts") or {}).items():
+        status = info.get("status")
+        if status == "ok":
+            c = info.get("counts") or {}
+            print(
+                f"- {h}: ok (cutoff {info.get('cutoff_iso')} -> {info.get('collected_at_iso')}, "
+                f"agy={c.get('agy_kept', 0)}/{c.get('agy_scanned', 0)}, "
+                f"pi={c.get('pi_kept', 0)}/{c.get('pi_scanned', 0)}, "
+                f"skipped_ops={c.get('skipped_ops', 0)}, skipped_trivial={c.get('skipped_trivial', 0)})"
+            )
+        else:
+            print(f"- {h}: {status} ({info.get('error', '')})")
+    print()
+
+    sessions = bundle.get("sessions") or []
+    if args.host:
+        sessions = [s for s in sessions if s.get("host") == args.host]
+    if args.harness:
+        sessions = [s for s in sessions if s.get("harness") == args.harness]
+
+    total = len(sessions)
+    start = max(0, args.offset)
+    end = min(total, start + args.limit) if args.limit > 0 else total
+    if total > 0:
+        print(f"Showing sessions {start + 1}..{end} of {total}")
+        print()
+
+    for idx, s in enumerate(sessions[start:end], start + 1):
+        role_tag = "worker/delegated" if s.get("is_child_worker") else "main/interactive"
+        resumed = " resumed" if s.get("resumed") else ""
+        cwd = f" cwd={s['cwd']}" if s.get("cwd") else ""
+        print(
+            f"## [{idx}] {s.get('host')} | {s.get('harness')} | {role_tag}{resumed} | "
+            f"{s.get('mtime_iso')} | id={s.get('session_id')}{cwd}"
+        )
+        if s.get("resumed") and s.get("topic_hint"):
+            print(f"Topic hint: {s['topic_hint']}")
+        for turn in s.get("turns") or []:
+            tag = "USER" if turn.get("role") == "user" else "ASSISTANT"
+            print(f"### {tag} ({turn.get('at', '')})")
+            print(turn.get("text", ""))
+            print()
+    return 0
+
+
+def cmd_finish(args: argparse.Namespace) -> int:
+    bundle_path = Path(args.bundle)
+    if not bundle_path.is_file():
+        print(f"[dream-gather] bundle not found: {bundle_path}", file=sys.stderr)
+        return 1
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    if bundle.get("readonly"):
+        print("[dream-gather] refusing to finish a --readonly bundle", file=sys.stderr)
+        return 1
+
+    state = load_state()
+    state_hosts = state.setdefault("hosts", {})
+    advanced = []
+    unchanged = []
+    for host, info in (bundle.get("hosts") or {}).items():
+        if info.get("status") == "ok" and info.get("collected_at_epoch"):
+            state_hosts[host] = {
+                "last_cutoff_epoch": float(info["collected_at_epoch"]),
+                "last_cutoff_iso": str(info.get("collected_at_iso") or ""),
+            }
+            advanced.append(host)
+        else:
+            unchanged.append(host)
+
+    ignored: list[str] = list(state.get("ignored_sessions") or [])
+    for sid in (args.ignore_session or []):
+        sid = sid.strip()
+        if sid and sid not in ignored:
+            ignored.append(sid)
+    env_sid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if env_sid and env_sid not in ignored:
+        ignored.append(env_sid)
+    state["ignored_sessions"] = ignored[-300:]
+
+    save_state(state)
+
+    if not args.keep_bundle:
+        try:
+            bundle_path.unlink()
+        except OSError:
+            pass
+
+    print(
+        f"[dream-gather] saved state: advanced={','.join(advanced) or 'none'} "
+        f"unchanged={','.join(unchanged) or 'none'}"
+    )
+
+    if not args.no_sync and MEMORY_SYNC_BIN.is_file():
+        res = subprocess.run([str(MEMORY_SYNC_BIN), "push"], check=False)
+        if res.returncode != 0:
+            print("[dream-gather] warning: memory-sync push returned non-zero", file=sys.stderr)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state = load_state()
+    print(f"state file: {STATE_PATH} ({'exists' if STATE_PATH.is_file() else 'not initialized'})")
+    for h, info in sorted((state.get("hosts") or {}).items()):
+        print(f"  {h:<10} last_cutoff={info.get('last_cutoff_iso', 'unset')}")
+    print(f"ignored sessions: {len(state.get('ignored_sessions') or [])}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Gather cross-host agy and pi session digests for dream.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_prep = sub.add_parser("prepare", help="Collect incremental sessions across hosts into a JSON bundle.")
+    p_prep.add_argument("--hosts", default=",".join(DEFAULT_HOSTS), help="Comma-separated hosts (default: stepmind,ali,mac).")
+    p_prep.add_argument("--since-hours", type=float, default=None, help="Override per-host cutoffs with last N hours.")
+    p_prep.add_argument("--output", default="", help="Bundle JSON output path.")
+    p_prep.add_argument("--timeout", type=int, default=90, help="Per-host probe timeout in seconds (default: 90).")
+    p_prep.add_argument("--max-turns", type=int, default=16, help="Max recent turns kept per session.")
+    p_prep.add_argument("--max-sessions", type=int, default=40, help="Max sessions kept per host.")
+    p_prep.add_argument("--include-ops", action="store_true", help="Include [dream-auto] and [worklog-auto] sessions.")
+    p_prep.add_argument("--readonly", action="store_true", help="Mark bundle read-only (cannot be passed to finish).")
+    p_prep.set_defaults(func=cmd_prepare)
+
+    p_show = sub.add_parser("show", help="Render a prepared bundle as readable markdown.")
+    p_show.add_argument("--bundle", required=True, help="Path to bundle JSON.")
+    p_show.add_argument("--host", default="", help="Filter by host.")
+    p_show.add_argument("--harness", default="", help="Filter by harness (agy or pi).")
+    p_show.add_argument("--offset", type=int, default=0, help="Start session index (0-based).")
+    p_show.add_argument("--limit", type=int, default=0, help="Max sessions to print (0 = all).")
+    p_show.set_defaults(func=cmd_show)
+
+    p_finish = sub.add_parser("finish", help="Advance cutoffs for ok hosts, clean up bundle, and sync memory.")
+    p_finish.add_argument("--bundle", required=True, help="Path to prepared bundle JSON.")
+    p_finish.add_argument("--ignore-session", action="append", default=[], help="Conversation ID to ignore on future runs.")
+    p_finish.add_argument("--keep-bundle", action="store_true", help="Do not delete bundle file.")
+    p_finish.add_argument("--no-sync", action="store_true", help="Skip memory-sync push after saving state.")
+    p_finish.set_defaults(func=cmd_finish)
+
+    p_status = sub.add_parser("status", help="Show per-host dream cutoffs.")
+    p_status.set_defaults(func=cmd_status)
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"[dream-gather] error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

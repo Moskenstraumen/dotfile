@@ -617,8 +617,9 @@ def resolve_rex_bin() -> str:
     return "rex"
 
 
-def rex_prefix(host: str) -> list[str]:
-    prefix = [resolve_rex_bin(), "--timeout", "25s"]
+def rex_prefix(host: str, rpc_timeout: int = 25) -> list[str]:
+    timeout_sec = max(25, min(3600, int(rpc_timeout)))
+    prefix = [resolve_rex_bin(), "--timeout", f"{timeout_sec}s"]
     return prefix if host in ("", "local", SELF_HOST) else [*prefix, "-S", host]
 
 
@@ -657,8 +658,8 @@ def is_transient_connection_error(output: str) -> bool:
     return TRANSIENT_CONNECTION_RE.search(output) is not None
 
 
-def rex_json(host: str, argv: list[str], retries: int = 2) -> dict:
-    command = [*rex_prefix(host), *argv]
+def rex_json(host: str, argv: list[str], retries: int = 2, rpc_timeout: int = 25) -> dict:
+    command = [*rex_prefix(host, rpc_timeout=rpc_timeout), *argv]
     for attempt in range(retries + 1):
         result = subprocess.run(command, capture_output=True, text=True)
         if not result.returncode:
@@ -670,8 +671,13 @@ def rex_json(host: str, argv: list[str], retries: int = 2) -> dict:
     raise ValueError("retries must be nonnegative")
 
 
-def resolve_rex_session(host: str, selector: str = "", retries: int = 2) -> str:
-    listing = rex_json(host, ["do", "-e", guard_lua_errors('return rex.call("session.list")')], retries=retries)
+def resolve_rex_session(host: str, selector: str = "", retries: int = 2, rpc_timeout: int = 25) -> str:
+    listing = rex_json(
+        host,
+        ["do", "-e", guard_lua_errors('return rex.call("session.list")')],
+        retries=retries,
+        rpc_timeout=min(30, max(25, rpc_timeout)),
+    )
     sessions = listing.get("sessions") or []
     if selector:
         for session in sessions:
@@ -680,21 +686,34 @@ def resolve_rex_session(host: str, selector: str = "", retries: int = 2) -> str:
         raise RuntimeError(f"Rex session not found on {host}: {selector}")
     if sessions:
         return sessions[0]["session_id"]
-    return rex_json(host, ["do", "-e", guard_lua_errors(
-        'local r,e=rex.call("session.create",{label="work"}); if e then error(e,0) end; return r'
-    )], retries=retries)["session_id"]
+    return rex_json(
+        host,
+        ["do", "-e", guard_lua_errors(
+            'local r,e=rex.call("session.create",{label="work"}); if e then error(e,0) end; return r'
+        )],
+        retries=retries,
+        rpc_timeout=min(30, max(25, rpc_timeout)),
+    )["session_id"]
 
 
 def run_lua(host: str, payload: dict, retries: int = 2) -> dict:
     # -s is essential on API 37: attach alone leaves rex.exec.session without
     # an execution context, and its options do not accept session_id.
-    sid = resolve_rex_session(host, payload.get("rex_session") or "", retries=retries)
+    mode = payload.get("mode") or ""
+    if mode == "exec_session":
+        raw_t = int(payload.get("timeout_sec") or 60)
+        rpc_timeout = min(3600, max(45, raw_t + 15))
+    elif mode == "wait":
+        rpc_timeout = min(300, max(45, int(payload.get("slice_sec") or 180) + 30))
+    else:
+        rpc_timeout = 45
+    sid = resolve_rex_session(host, payload.get("rex_session") or "", retries=retries, rpc_timeout=rpc_timeout)
     source = guard_lua_errors(LUA_SCRIPT.read_text(encoding="utf-8"))
     with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as stream:
         json.dump(payload, stream, ensure_ascii=False)
         path = stream.name
     try:
-        return rex_json(host, ["do", "-s", sid, "-e", source, "--args", "@" + path], retries=retries)
+        return rex_json(host, ["do", "-s", sid, "-e", source, "--args", "@" + path], retries=retries, rpc_timeout=rpc_timeout)
     finally:
         Path(path).unlink(missing_ok=True)
 

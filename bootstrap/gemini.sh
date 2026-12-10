@@ -55,8 +55,8 @@ ensure_real_directory "$AGY_CLI_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rexian/scripts"
-ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/memory"
-ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/dream"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/memory/scripts"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/dream/scripts"
 ensure_real_directory "$GEMINI_ROOT/memory/journal"
 
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
@@ -103,6 +103,26 @@ with open(tmp, "w", encoding="utf-8") as fh:
     fh.write("\n")
 os.replace(tmp, path)
 PY
+
+if [ "$(uname -s)" = "Linux" ] && [ -d "/data/projects" ] && [ ! -d "/mnt/cpfs/xuyucheng-fileset" ]; then
+	SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+	ensure_real_directory "$SYSTEMD_USER_DIR"
+	for unit in rex-ops-dream.service rex-ops-dream.timer rex-ops-worklog.service rex-ops-worklog.timer; do
+		link_managed_path "$DOTFILES_ROOT/agent/gemini/systemd/$unit" "$SYSTEMD_USER_DIR/$unit"
+	done
+	if have systemctl; then
+		case "$(systemctl --user is-system-running 2>/dev/null || true)" in
+			running|degraded)
+				systemctl --user daemon-reload
+				systemctl --user enable --now rex-ops-dream.timer rex-ops-worklog.timer
+				log "enabled stepmind systemd user timers: rex-ops-dream.timer, rex-ops-worklog.timer"
+				;;
+			*)
+				warn "systemd --user is not active; timers linked in $SYSTEMD_USER_DIR but not enabled"
+				;;
+		esac
+	fi
+fi
 
 if ! have agy; then
 	warn 'agy CLI is unavailable; run setup.sh on macOS to install antigravity-cli'

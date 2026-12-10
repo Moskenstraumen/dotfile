@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Sync shared ~/.gemini/memory markdown files across Rex hosts (stepmind single source of truth).
+
+Transfers compact base64 JSON payloads through rexian --exec rather than rex cp,
+avoiding container/CPFS statvfs zero-free-space rejections (e.g., on ali) while
+performing atomic per-file replacement on every host.
+"""
+
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+SOURCE_HOST = "stepmind"
+PEER_HOSTS = ("ali", "mac")
+MEMORY_DIR = Path.home() / ".gemini/memory"
+PULL_STATE_PATH = MEMORY_DIR / ".pull_state.json"
+_SIBLING_REXIAN = Path(__file__).resolve().parents[2] / "rexian/scripts/rexian"
+REXIAN_BIN = _SIBLING_REXIAN if _SIBLING_REXIAN.is_file() else Path.home() / ".gemini/config/skills/rexian/scripts/rexian"
+
+REMOTE_READ_SRC = r'''
+import base64, hashlib, json
+from pathlib import Path
+
+root = Path.home() / ".gemini/memory"
+files = {}
+digests = {}
+if root.is_dir():
+    for entry in sorted(root.iterdir()):
+        if entry.name.startswith(".") or not entry.is_file() or entry.suffix != ".md":
+            continue
+        data = entry.read_bytes()
+        files[entry.name] = base64.b64encode(data).decode("ascii")
+        digests[entry.name] = hashlib.sha256(data).hexdigest()
+    journal = root / "journal"
+    if journal.is_dir():
+        for entry in sorted(journal.iterdir()):
+            if entry.name.startswith(".") or not entry.is_file() or entry.suffix != ".md":
+                continue
+            rel = f"journal/{entry.name}"
+            data = entry.read_bytes()
+            files[rel] = base64.b64encode(data).decode("ascii")
+            digests[rel] = hashlib.sha256(data).hexdigest()
+print(json.dumps({"ok": True, "files": files, "digests": digests}))
+'''
+
+REMOTE_WRITE_SRC = r'''
+import base64, json, os, sys
+from pathlib import Path
+
+payload = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+files = payload.get("files") or {}
+root = Path.home() / ".gemini/memory"
+root.mkdir(parents=True, exist_ok=True)
+(root / "journal").mkdir(parents=True, exist_ok=True)
+written = []
+for rel, b64 in files.items():
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts or p.suffix != ".md":
+        raise ValueError(f"unsafe relative path: {rel}")
+    if len(p.parts) not in (1, 2) or (len(p.parts) == 2 and p.parts[0] != "journal"):
+        raise ValueError(f"unsupported memory path: {rel}")
+    if p.name.startswith("."):
+        raise ValueError(f"hidden path rejected: {rel}")
+    dst = root / p
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(base64.b64decode(b64))
+    os.replace(tmp, dst)
+    written.append(rel)
+print(json.dumps({"ok": True, "written": sorted(written)}))
+'''
+
+
+def detect_host() -> str:
+    override = os.environ.get("REXIAN_SELF_HOST", "").strip()
+    if override:
+        return override
+    if sys.platform == "darwin":
+        return "mac"
+    if Path("/mnt/cpfs/xuyucheng-fileset").is_dir():
+        return "ali"
+    if Path("/data/projects").is_dir():
+        return "stepmind"
+    return "local"
+
+
+def collect_managed_files(root: Path) -> dict[str, Path]:
+    """Return relative POSIX path -> absolute Path for shared markdown memory files."""
+    files: dict[str, Path] = {}
+    if not root.is_dir():
+        return files
+    for entry in sorted(root.iterdir()):
+        if entry.name.startswith(".") or not entry.is_file() or entry.suffix != ".md":
+            continue
+        files[entry.name] = entry
+    journal = root / "journal"
+    if journal.is_dir():
+        for entry in sorted(journal.iterdir()):
+            if entry.name.startswith(".") or not entry.is_file() or entry.suffix != ".md":
+                continue
+            files[f"journal/{entry.name}"] = entry
+    return files
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_local_payload(root: Path) -> tuple[dict[str, str], dict[str, str]]:
+    files_b64: dict[str, str] = {}
+    digests: dict[str, str] = {}
+    for rel, path in collect_managed_files(root).items():
+        raw = path.read_bytes()
+        files_b64[rel] = base64.b64encode(raw).decode("ascii")
+        digests[rel] = sha256_bytes(raw)
+    return files_b64, digests
+
+
+def write_local_payload(root: Path, files_b64: dict[str, str]) -> list[str]:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "journal").mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    for rel, b64 in sorted(files_b64.items()):
+        p = Path(rel)
+        if p.is_absolute() or ".." in p.parts or p.suffix != ".md" or p.name.startswith("."):
+            continue
+        if len(p.parts) not in (1, 2) or (len(p.parts) == 2 and p.parts[0] != "journal"):
+            continue
+        dst = root / p
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+        tmp.write_bytes(base64.b64decode(b64))
+        os.replace(tmp, dst)
+        written.append(rel)
+    return written
+
+
+def write_pull_state(digests: dict[str, str]) -> None:
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "source": SOURCE_HOST,
+        "pulled_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "digests": digests,
+    }
+    tmp = PULL_STATE_PATH.with_name(f".pull_state.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, PULL_STATE_PATH)
+
+
+def read_pull_state() -> dict | None:
+    if not PULL_STATE_PATH.is_file():
+        return None
+    try:
+        return json.loads(PULL_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def parse_timeout_seconds(timeout_str: str) -> int:
+    s = str(timeout_str).strip().lower()
+    if s.endswith("ms"):
+        return max(10, int(float(s[:-2]) / 1000))
+    if s.endswith("s"):
+        return max(10, int(float(s[:-1])))
+    if s.endswith("m"):
+        return max(30, int(float(s[:-1]) * 60))
+    return max(10, int(float(s)))
+
+
+def run_remote_python(host: str, script_src: str, arg_b64: str | None, timeout_sec: int) -> tuple[bool, dict | str]:
+    if not REXIAN_BIN.is_file():
+        return False, f"rexian not found at {REXIAN_BIN}"
+    code_b64 = base64.b64encode(script_src.encode("utf-8")).decode("ascii")
+    if arg_b64 is not None:
+        remote_cmd = (
+            "python3 -c 'import base64,sys;"
+            "code=base64.b64decode(sys.argv[1]).decode(\"utf-8\");"
+            "sys.argv=[\"remote\",sys.argv[2]];"
+            "exec(compile(code,\"<sync>\",\"exec\"),{\"__name__\":\"__main__\"})' "
+            f"{code_b64} {arg_b64}"
+        )
+    else:
+        remote_cmd = (
+            "python3 -c 'import base64,sys;"
+            "code=base64.b64decode(sys.argv[1]).decode(\"utf-8\");"
+            "exec(compile(code,\"<sync>\",\"exec\"),{\"__name__\":\"__main__\"})' "
+            f"{code_b64}"
+        )
+    cmd = [
+        str(REXIAN_BIN),
+        "--host",
+        host,
+        "--cwd",
+        "/tmp",
+        "--timeout",
+        str(timeout_sec),
+        "--max-bytes",
+        "2097152",
+        "--raw",
+        "--exec",
+        remote_cmd,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec + 30, check=False)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout_sec}s"
+    except OSError as exc:
+        return False, str(exc)
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        return False, detail[:400]
+
+    raw = res.stdout.strip()
+    try:
+        return True, json.loads(raw)
+    except Exception:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    return True, json.loads(line)
+                except Exception:
+                    pass
+        return False, f"unexpected output from {host}: {raw[:200]}"
+
+
+def push_to_host(host: str, files_b64: dict[str, str], timeout_sec: int) -> tuple[str, bool, str]:
+    payload_b64 = base64.b64encode(json.dumps({"files": files_b64}).encode("utf-8")).decode("ascii")
+    ok, result = run_remote_python(host, REMOTE_WRITE_SRC, payload_b64, timeout_sec)
+    if not ok:
+        return host, False, str(result)
+    assert isinstance(result, dict)
+    written = result.get("written") or []
+    return host, True, f"{len(written)} files"
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    host = detect_host()
+    if host == SOURCE_HOST:
+        if not args.quiet:
+            print(f"[memory-sync] {SOURCE_HOST} is the source of truth; nothing to pull")
+        return 0
+    timeout_sec = parse_timeout_seconds(args.timeout)
+    ok, result = run_remote_python(SOURCE_HOST, REMOTE_READ_SRC, None, timeout_sec)
+    if not ok:
+        print(f"[memory-sync] pull from {SOURCE_HOST} failed: {result}", file=sys.stderr)
+        return 1
+    assert isinstance(result, dict)
+    files_b64 = result.get("files") or {}
+    written = write_local_payload(MEMORY_DIR, files_b64)
+    _, digests = load_local_payload(MEMORY_DIR)
+    write_pull_state(digests)
+    if not args.quiet:
+        print(f"[memory-sync] {SOURCE_HOST} -> {host}: pulled {len(written)} files ({', '.join(written)})")
+    return 0
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    if os.environ.get("REXIAN_CHILD") == "1":
+        print("[memory-sync] forbidden inside REXIAN_CHILD=1 worker", file=sys.stderr)
+        return 1
+    host = detect_host()
+    timeout_sec = parse_timeout_seconds(args.timeout)
+    files_b64, local_digests = load_local_payload(MEMORY_DIR)
+    if not files_b64:
+        print(f"[memory-sync] no managed markdown files in {MEMORY_DIR}", file=sys.stderr)
+        return 1
+
+    if host != SOURCE_HOST:
+        if not args.force:
+            state = read_pull_state()
+            if not state or not isinstance(state.get("digests"), dict):
+                print(
+                    f"[memory-sync] refusing to push from {host} without a prior pull; "
+                    "run 'memory-sync pull' first (or pass --force)",
+                    file=sys.stderr,
+                )
+                return 2
+            ok, remote = run_remote_python(SOURCE_HOST, REMOTE_READ_SRC, None, timeout_sec)
+            if not ok:
+                print(f"[memory-sync] cannot verify {SOURCE_HOST} before push: {remote}", file=sys.stderr)
+                return 1
+            assert isinstance(remote, dict)
+            remote_digests = remote.get("digests") or {}
+            prev_digests: dict[str, str] = state["digests"]
+            changed = [
+                rel
+                for rel in sorted(set(remote_digests) | set(prev_digests))
+                if remote_digests.get(rel) != prev_digests.get(rel)
+            ]
+            if changed:
+                print(
+                    f"[memory-sync] conflict: {SOURCE_HOST} changed since last pull "
+                    f"({', '.join(changed)}); run 'memory-sync pull' and reconcile first",
+                    file=sys.stderr,
+                )
+                return 2
+
+        _, ok, detail = push_to_host(SOURCE_HOST, files_b64, timeout_sec)
+        if not ok:
+            print(f"[memory-sync] {host} -> {SOURCE_HOST}: failed ({detail})", file=sys.stderr)
+            return 1
+        write_pull_state(local_digests)
+        if not args.quiet:
+            print(f"[memory-sync] {host} -> {SOURCE_HOST}: ok ({detail})")
+
+        if args.hosts:
+            peers = [h.strip() for h in args.hosts.split(",") if h.strip() and h.strip() not in (host, SOURCE_HOST)]
+        else:
+            peers = [h for h in PEER_HOSTS if h != host]
+    else:
+        if args.hosts:
+            peers = [h.strip() for h in args.hosts.split(",") if h.strip() and h.strip() != SOURCE_HOST]
+        else:
+            peers = list(PEER_HOSTS)
+
+    failures = 0
+    if peers:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(peers)) as pool:
+            futs = [pool.submit(push_to_host, peer, files_b64, timeout_sec) for peer in peers]
+            for fut in concurrent.futures.as_completed(futs):
+                peer, ok, detail = fut.result()
+                if ok:
+                    if not args.quiet:
+                        print(f"[memory-sync] {host} -> {peer}: ok ({detail})")
+                else:
+                    failures += 1
+                    print(f"[memory-sync] {host} -> {peer}: skipped/failed ({detail})", file=sys.stderr)
+
+    if failures and args.strict:
+        return 1
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    host = detect_host()
+    files = collect_managed_files(MEMORY_DIR)
+    print(f"host: {host} (source of truth: {SOURCE_HOST})")
+    print(f"dir:  {MEMORY_DIR}")
+    for rel, path in files.items():
+        data = path.read_bytes()
+        lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        note = ""
+        if rel == "MEMORY.md" and (lines > 60 or len(data) > 12288):
+            note = "  [WARN: exceeds 60 lines / 12 KB target]"
+        print(f"  {rel:<24} {lines:>4} lines  {len(data):>6} bytes{note}")
+    state = read_pull_state()
+    if state:
+        print(f"last pull: {state.get('pulled_at')} from {state.get('source')}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Sync shared ~/.gemini/memory files across Rex hosts.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_push = sub.add_parser("push", help="Push managed memory files from stepmind to peers (or promote from peer).")
+    p_push.add_argument("--hosts", default="", help="Comma-separated target peers (default: ali,mac).")
+    p_push.add_argument("--timeout", default="90s", help="Per-host timeout (default: 90s).")
+    p_push.add_argument("--strict", action="store_true", help="Exit non-zero if any peer is unreachable.")
+    p_push.add_argument("--force", action="store_true", help="Skip pull-digest check when pushing from non-stepmind.")
+    p_push.add_argument("--quiet", action="store_true", help="Suppress success output.")
+    p_push.set_defaults(func=cmd_push)
+
+    p_pull = sub.add_parser("pull", help="Pull managed memory files from stepmind to local host.")
+    p_pull.add_argument("--timeout", default="90s", help="Timeout (default: 90s).")
+    p_pull.add_argument("--quiet", action="store_true", help="Suppress success output.")
+    p_pull.set_defaults(func=cmd_pull)
+
+    p_status = sub.add_parser("status", help="Show local memory files and sync state.")
+    p_status.set_defaults(func=cmd_status)
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"[memory-sync] error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Launch scheduled dream or worklog interactive agy sessions inside the Rex 'ops' session."""
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+CST = timezone(timedelta(hours=8))
+DEFAULT_SESSION = "ops"
+DEFAULT_CWD = "/data/projects"
+_SIBLING_DREAM_GATHER = Path(__file__).resolve().parents[2] / "skills/dream/scripts/dream-gather"
+DREAM_GATHER = _SIBLING_DREAM_GATHER if _SIBLING_DREAM_GATHER.is_file() else Path.home() / ".gemini/config/skills/dream/scripts/dream-gather"
+
+
+def find_rex() -> str:
+    for candidate in (
+        shutil.which("rex"),
+        str(Path.home() / ".local/bin/rex"),
+        "/opt/homebrew/bin/rex",
+        "/usr/local/bin/rex",
+    ):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError("rex binary not found")
+
+
+def ensure_ops_session(rex_bin: str, session_label: str, dry_run: bool) -> None:
+    res = subprocess.run([rex_bin, "ls", "--json"], capture_output=True, text=True, timeout=15, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            items = json.loads(res.stdout)
+            if isinstance(items, dict):
+                items = items.get("sessions") or []
+            for item in items:
+                if isinstance(item, dict) and item.get("label") == session_label:
+                    return
+        except Exception:
+            pass
+    if dry_run:
+        print(f"[rex-ops-launch] dry-run: would create Rex session '{session_label}'")
+        return
+    create = subprocess.run(
+        [rex_bin, "api", "call", "session.create", json.dumps({"label": session_label})],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if create.returncode != 0:
+        raise RuntimeError(f"failed to create Rex session '{session_label}': {(create.stderr or create.stdout).strip()}")
+
+
+def build_dream_prompt(bundle_path: Path, today_str: str) -> str:
+    return (
+        f"[dream-auto] Scheduled daily dream consolidation ({today_str}).\n\n"
+        "Read and follow `~/.gemini/config/skills/dream/SKILL.md` strictly.\n"
+        f"The incremental 3-host (stepmind, ali, mac) agy and pi session digest has already been prepared at `{bundle_path}`.\n"
+        f"1. Inspect the digest with `~/.gemini/config/skills/dream/scripts/dream-gather show --bundle {bundle_path}` "
+        "(use `--host`, `--offset`, and `--limit` if large).\n"
+        "2. Consolidate, deduplicate, archive obsolete entries, and update `~/.gemini/memory/` (no git).\n"
+        "3. Apply stratified extraction for rexian worker / delegated sessions: extract verified infra facts and diagnosed "
+        "dead ends, defer to main sessions on conflict, and do not extract user preferences from delegated initial prompts.\n"
+        f"4. After successful consolidation, run `~/.gemini/config/skills/dream/scripts/dream-gather finish --bundle {bundle_path}` "
+        "to advance reachable hosts' cutoffs, record this session ID as ignored, remove the temporary bundle, and push updated "
+        "memory files to ali and mac via `memory-sync push`.\n"
+        "5. Output a concise summary of changes (added, deduplicated, archived, journal updates, unreachable hosts, and /learn candidates) "
+        "and keep this window ready for review."
+    )
+
+
+def build_worklog_prompt(today_str: str) -> str:
+    return (
+        f"[worklog-auto] Scheduled daily 21:00 Feishu research worklog update ({today_str}).\n\n"
+        "Read and strictly follow `~/.gemini/config/skills/worklog/SKILL.md` and `~/.gemini/memory/worklog-index.md`.\n"
+        "1. Review active WIP entries in Feishu Research worklog and check today's first-hand execution evidence on stepmind "
+        "(`/mnt/ws-jfs/xuyucheng-hw/runs/`, `rjob`, eval outputs) and ali (`/mnt/cpfs/cache/xuyucheng/runs/`, TensorBoard, "
+        "checkpoints, data outputs) via local checks or rexian `--read`/`--exec`. Never guess or rely on unverified summaries.\n"
+        "2. For each verified update with first-hand evidence: if training occurred, generate TensorBoard curves with `plot_dynamics.py`; "
+        "draft strictly per worklog template without writing any report draft to disk; pass `lint_worklog.py` via stdin; update Feishu "
+        "directly with `--as bot`; insert plots and delete temporary PNGs immediately; re-fetch with `--as bot` to verify.\n"
+        "3. If any Feishu document was created or renamed, update `~/.gemini/memory/worklog-index.md`.\n"
+        "4. If any item lacks verifiable first-hand evidence, do not publish it; list it clearly under pending verification. "
+        "If there were no verifiable updates today, report that without modifying Feishu.\n"
+        "5. Output a concise summary of published updates, verification results, and any pending items in this window."
+    )
+
+
+def launch_agy_window(rex_bin: str, session_label: str, window_label: str, cwd: str, prompt: str, dry_run: bool) -> int:
+    # Run login zsh so ~/.zshenv and ~/.zprofile load PATH, nvm, and local proxy settings,
+    # explicitly clearing REXIAN_CHILD so the scheduled session is a first-class stepmind writer.
+    boot = (
+        "unset REXIAN_CHILD REXIAN_JOB_ID REXIAN_STATE_FILE "
+        "ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID "
+        "ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_SOURCE_METADATA; "
+        'exec agy --dangerously-skip-permissions -i "$1"'
+    )
+    cmd = [
+        rex_bin,
+        "run",
+        "-s",
+        session_label,
+        "--focus=false",
+        "--keep-open",
+        "--label",
+        window_label,
+        "-c",
+        cwd,
+        "--shell=none",
+        "--",
+        "/usr/bin/env",
+        "zsh",
+        "-lc",
+        boot,
+        "rex-ops-agy",
+        prompt,
+    ]
+    if dry_run:
+        print(f"[rex-ops-launch] dry-run: session={session_label} label={window_label} cwd={cwd}")
+        print("--- PROMPT ---")
+        print(prompt)
+        return 0
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if res.returncode != 0:
+        print(
+            f"[rex-ops-launch] rex run failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()}",
+            file=sys.stderr,
+        )
+        return res.returncode
+    print(f"[rex-ops-launch] launched window '{window_label}' in Rex session '{session_label}'")
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    return 0
+
+
+def run_dream(args: argparse.Namespace, rex_bin: str, now_dt: datetime) -> int:
+    stamp = now_dt.strftime("%Y%m%d-%H%M%S")
+    today_str = now_dt.strftime("%Y-%m-%d")
+    mmdd = now_dt.strftime("%m%d")
+    bundle_path = Path(f"/tmp/dream-gather-{stamp}.json")
+
+    prep_cmd = [str(DREAM_GATHER), "prepare", "--output", str(bundle_path)]
+    if args.dry_run:
+        prep_cmd.append("--readonly")
+    prep = subprocess.run(prep_cmd, capture_output=True, text=True, timeout=240, check=False)
+    if prep.returncode != 0:
+        print(f"[rex-ops-launch] dream-gather prepare failed: {(prep.stderr or prep.stdout).strip()}", file=sys.stderr)
+        return prep.returncode
+
+    try:
+        summary = json.loads(prep.stdout)
+    except Exception as exc:
+        print(f"[rex-ops-launch] invalid dream-gather summary: {exc}\n{prep.stdout}", file=sys.stderr)
+        return 1
+
+    total = int(summary.get("total_sessions") or 0)
+    print(f"[rex-ops-launch] dream gather summary: total_sessions={total} hosts={summary.get('hosts')}")
+    if total == 0 and not args.force:
+        if not args.dry_run:
+            subprocess.run(
+                [str(DREAM_GATHER), "finish", "--bundle", str(bundle_path), "--no-sync"],
+                check=False,
+            )
+        else:
+            bundle_path.unlink(missing_ok=True)
+        print("[rex-ops-launch] no new sessions across reachable hosts; skipped opening dream window")
+        return 0
+
+    ensure_ops_session(rex_bin, args.session, args.dry_run)
+    prompt = build_dream_prompt(bundle_path, today_str)
+    rc = launch_agy_window(rex_bin, args.session, f"dream-{mmdd}", args.cwd, prompt, args.dry_run)
+    if args.dry_run:
+        bundle_path.unlink(missing_ok=True)
+    return rc
+
+
+def run_worklog(args: argparse.Namespace, rex_bin: str, now_dt: datetime) -> int:
+    today_str = now_dt.strftime("%Y-%m-%d")
+    mmdd = now_dt.strftime("%m%d")
+
+    ensure_ops_session(rex_bin, args.session, args.dry_run)
+    prompt = build_worklog_prompt(today_str)
+    return launch_agy_window(rex_bin, args.session, f"worklog-{mmdd}", args.cwd, prompt, args.dry_run)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Launch scheduled dream or worklog interactive agy window in Rex.")
+    parser.add_argument("job", choices=("dream", "worklog"), help="Scheduled ops job to run.")
+    parser.add_argument("--session", default=DEFAULT_SESSION, help="Target Rex session label (default: ops).")
+    parser.add_argument("--cwd", default=DEFAULT_CWD, help="Working directory for the agy window.")
+    parser.add_argument("--dry-run", action="store_true", help="Prepare context and print prompt without opening a Rex window.")
+    parser.add_argument("--force", action="store_true", help="Launch dream window even if 0 new sessions were found.")
+    args = parser.parse_args()
+
+    lock_path = Path(f"/tmp/rex-ops-{args.job}.lock")
+    lock_fh = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"[rex-ops-launch] another '{args.job}' launcher is already running; skipping")
+        return 0
+
+    try:
+        rex_bin = find_rex()
+        now_dt = datetime.now(CST)
+        if args.job == "dream":
+            return run_dream(args, rex_bin, now_dt)
+        return run_worklog(args, rex_bin, now_dt)
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fh.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

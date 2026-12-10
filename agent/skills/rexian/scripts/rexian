@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -598,8 +599,27 @@ def detect_self_host() -> str:
 SELF_HOST = detect_self_host()
 
 
+def resolve_rex_bin() -> str:
+    override = os.environ.get("REX_BIN")
+    if override:
+        return override
+    found = shutil.which("rex")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local/bin/rex",
+        Path("/opt/homebrew/bin/rex"),
+        Path("/usr/local/bin/rex"),
+        Path("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "rex"
+
+
 def rex_prefix(host: str) -> list[str]:
-    return ["rex"] if host in ("", "local", SELF_HOST) else ["rex", "-S", host]
+    prefix = [resolve_rex_bin(), "--timeout", "25s"]
+    return prefix if host in ("", "local", SELF_HOST) else [*prefix, "-S", host]
 
 
 def default_cwd(host: str) -> str:
@@ -609,15 +629,49 @@ def default_cwd(host: str) -> str:
     }.get(host, os.getcwd())
 
 
-def rex_json(host: str, argv: list[str]) -> dict:
-    result = subprocess.run([*rex_prefix(host), *argv], capture_output=True, text=True)
-    if result.returncode:
-        raise RuntimeError((result.stderr or result.stdout).strip() or f"rex exited {result.returncode}")
-    return json.loads(result.stdout)
+LUA_ERROR_PREFIX = "rexian Lua script failed: "
+TRANSIENT_CONNECTION_RE = re.compile(
+    r"could not be reached|timed out|connection reset|broken pipe|"
+    r"unexpected eof|failed to websocket dial|i/o timeout|"
+    r"\bdial\b[^\n]*connection refused|connection refused[^\n]*\bdial\b|"
+    r"(?:websocket|control)[^\n]*(?:connect|dial)[^\n]*\beof\b|"
+    r"\beof\b[^\n]*(?:websocket|control)[^\n]*(?:connect|dial)|"
+    r"(?:connect|dial)[^\n]*(?:websocket|control)[^\n]*\beof\b",
+    re.IGNORECASE,
+)
 
 
-def resolve_rex_session(host: str, selector: str = "") -> str:
-    listing = rex_json(host, ["do", "-e", 'return rex.call("session.list")'])
+def guard_lua_errors(source: str) -> str:
+    # Rex prints Lua errors and transport errors with the same CLI prefix.
+    # Mark script failures so even transport-like error text cannot be retried.
+    return (
+        "local ok, result = pcall(function()\n" + source + "\nend)\n"
+        f"if not ok then error({json.dumps(LUA_ERROR_PREFIX)} .. tostring(result), 0) end\n"
+        "return result"
+    )
+
+
+def is_transient_connection_error(output: str) -> bool:
+    if LUA_ERROR_PREFIX.lower() in output.lower():
+        return False
+    return TRANSIENT_CONNECTION_RE.search(output) is not None
+
+
+def rex_json(host: str, argv: list[str], retries: int = 2) -> dict:
+    command = [*rex_prefix(host), *argv]
+    for attempt in range(retries + 1):
+        result = subprocess.run(command, capture_output=True, text=True)
+        if not result.returncode:
+            return json.loads(result.stdout)
+        output = result.stderr + "\n" + result.stdout
+        if attempt >= retries or not is_transient_connection_error(output):
+            raise RuntimeError((result.stderr or result.stdout).strip() or f"rex exited {result.returncode}")
+        time.sleep(1.5 * (attempt + 1))
+    raise ValueError("retries must be nonnegative")
+
+
+def resolve_rex_session(host: str, selector: str = "", retries: int = 2) -> str:
+    listing = rex_json(host, ["do", "-e", guard_lua_errors('return rex.call("session.list")')], retries=retries)
     sessions = listing.get("sessions") or []
     if selector:
         for session in sessions:
@@ -626,18 +680,21 @@ def resolve_rex_session(host: str, selector: str = "") -> str:
         raise RuntimeError(f"Rex session not found on {host}: {selector}")
     if sessions:
         return sessions[0]["session_id"]
-    return rex_json(host, ["do", "-e", 'local r,e=rex.call("session.create",{label="work"}); if e then error(e,0) end; return r'])["session_id"]
+    return rex_json(host, ["do", "-e", guard_lua_errors(
+        'local r,e=rex.call("session.create",{label="work"}); if e then error(e,0) end; return r'
+    )], retries=retries)["session_id"]
 
 
-def run_lua(host: str, payload: dict) -> dict:
+def run_lua(host: str, payload: dict, retries: int = 2) -> dict:
     # -s is essential on API 37: attach alone leaves rex.exec.session without
     # an execution context, and its options do not accept session_id.
-    sid = resolve_rex_session(host, payload.get("rex_session") or "")
+    sid = resolve_rex_session(host, payload.get("rex_session") or "", retries=retries)
+    source = guard_lua_errors(LUA_SCRIPT.read_text(encoding="utf-8"))
     with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as stream:
         json.dump(payload, stream, ensure_ascii=False)
         path = stream.name
     try:
-        return rex_json(host, ["do", "-s", sid, str(LUA_SCRIPT), "--args", "@" + path])
+        return rex_json(host, ["do", "-s", sid, "-e", source, "--args", "@" + path], retries=retries)
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -836,16 +893,12 @@ def handle_worker(args) -> int:
                 "inspect_req_b64": encode_req(request),
                 "settled_marker": f"REXIAN_{request['envelope_token']}_SETTLED",
                 "slice_sec": seconds, "keep_open": args.keep_open, "started_at": int(started_at),
-            })
+            }, retries=0)
             reconnect_attempts = 0
         except Exception as exc:
             # Reconnect only after transport errors, to the same window. A
             # deterministic script or probe failure is not a reconnect request.
-            transient = any(word in str(exc).lower() for word in (
-                "connection", "broken pipe", "eof", "unavailable", "read tcp",
-                "write tcp", "deadline exceeded", "request timeout", "ssh:",
-                "stream is closed", "server is not running",
-            ))
+            transient = is_transient_connection_error(str(exc))
             if not transient:
                 return print_worker({**result, "ok": False, "state": "error", "kept_open": True,
                                      "message": str(exc)}, args.json)

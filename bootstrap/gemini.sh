@@ -54,11 +54,15 @@ fi
 ensure_real_directory "$AGY_CLI_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rexian/scripts"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/memory"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/dream"
+ensure_real_directory "$GEMINI_ROOT/memory/journal"
 
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
 apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
 
-# Merge block-subagent into local hooks.json without overwriting host-specific Orca hooks.
+# Merge our named hooks without overwriting other local hooks.
 python3 - "$GEMINI_CONFIG_ROOT/hooks.json" <<'PY'
 import json, os, sys
 path = sys.argv[1]
@@ -77,6 +81,20 @@ data["block-subagent"] = {
                 {
                     "type": "command",
                     "command": "python3 ~/.gemini/config/block-subagent.py",
+                    "timeout": 10,
+                }
+            ],
+        }
+    ],
+}
+data["inject-memory"] = {
+    "enabled": True,
+    "SessionStart": [
+        {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "python3 ~/.gemini/config/inject-memory.py",
                     "timeout": 10,
                 }
             ],

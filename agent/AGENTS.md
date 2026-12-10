@@ -1,8 +1,8 @@
 # Hosts and routing
 
-- `mac` (`/Users/moskenstraumen/Documents/Work/step`): interactive entry point, orchestration, full network reachability, local configuration, and cross-host synchronization.
+- `stepmind` (`/data/projects`): always-on primary Rex and `agy` host, model deployment, evaluation, and Feishu research worklog maintenance; personal writable JuiceFS at `/mnt/ws-jfs/xuyucheng-hw`.
+- `mac` (`/Users/moskenstraumen/Documents/Work/step`): local interactive client (`Rex.app`), full network reachability, local repositories (`pa-studio` and `dotfile`), and GitLab reverse tunnel to `ali`.
 - `ali` (`/mnt/cpfs/xuyucheng-fileset`): code, datasets, and PAI DLC training; put run artifacts, logs, and staging under `/mnt/cpfs/cache/xuyucheng/runs` and exported HF checkpoints under `/mnt/data/xuyucheng/runs/checkpoints` (CPFS metadata is slow: access known paths directly and list one level at a time).
-- `stepmind` (`/data/projects`): model deployment and evaluation.
 
 # Working style
 
@@ -14,6 +14,10 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 - **Clear structure**: Keep one main point per sentence and break complex causal chains into short sentences with explicit subjects and conditions. Match the presentation format to the content, and omit repetitive summaries or excessive heading levels.
 - **Calibrated certainty**: Keep key data, constraints, and uncertainty intact instead of dropping them for brevity. Avoid absolute claims without code checks or mathematical proof, and inspect the full dataset or source code before judging. Distinguish runtime verification from static checks or source-based inference in natural prose, without adding mechanical labels to headings.
 - **Clean refactoring**: Do not preserve backward compatibility unless explicitly asked; prefer clean refactoring over incremental patching.
+- Keep established technical terms in English, such as pattern, thinking, rollout, mask, trajectory, and pairwise, rather than over-translating them. Never use the term "双盲".
+- Use formal, plain technical prose. Avoid internet slang, colloquial abbreviations, figurative jargon, slash-separated lists (use conjunctions or Chinese enumeration commas instead), and excessive parentheses or bold formatting.
+- Before submitting large jobs on a new cluster or topology, offline-render the full environment, CLI flags, resource quotas, and mounts and diff them against a working reference job.
+- Do not automatically retry failed or stalled jobs. Diagnose the root cause first and let the user decide the fix.
 
 # Descriptive names
 
@@ -21,18 +25,18 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 
 # Delegation
 
-- Main interactive sessions run `antigravity` (`agy`) in the target host's Orca workspace (`mac`, `ali`, or `stepmind`), with native subagents (`invoke_subagent`, `define_subagent`) disabled by the `block-subagent` `PreToolUse` hook. Handle simple local reads, checks, and single-turn work directly.
-- Use Orca `orchestration` (`worker-start`, `send`, `reply`, `worker-read`) for delegated subagent work: parallel or isolated worktree changes, multi-turn codebase investigations, cross-host coordination (`--on ali` / `--on stepmind`, including unattended `ali` <-> `stepmind` deployment and evaluation SOPs), task DAGs and supervision, or background jobs. Default to `--agent pi --model gw/gpt-6.1-sol --effort high` unless another agent, model, or effort is explicitly requested. Use `orca-cli` for one-way handoffs, worktree and terminal management, and Orca's embedded browser.
-- Dispatched Orca workers (prompts with Task/Dispatch IDs, typically `pi`) execute tools directly within their assigned scope, return verifiable evidence (`file:line`, commit SHA, diffs, verification output) via `worker_done`, and never initiate remote `--on` placement themselves (ask the coordinator instead).
-- Give every delegated worker a self-contained prompt with full context, exact paths, non-overlapping file ownership across concurrent workers, and verification commands, and inspect actual diffs and verification output before claiming completion, not just worker summaries.
+- Main interactive sessions run `antigravity` (`agy`) inside Rex, primarily on `stepmind` or locally on `mac` and `ali`. Native subagents (`invoke_subagent` and `define_subagent`) are disabled by the `block-subagent` `PreToolUse` hook. Handle simple local reads and checks directly.
+- Use the `rexian` skill (`~/.gemini/config/skills/rexian/scripts/rexian`) for cross-host file reads (`--read`), deterministic remote shell checks (`--exec`), and multi-turn, parallel, or cross-host worker delegation across `stepmind`, `ali`, and `mac`. Interactive workers open as normal visible Rex windows with `focus = false`. They default to `pi` with `modelproxy/gpt-6.1-sol-coding` and `high` effort across all hosts, and support `--harness agy` explicitly.
+- Inside a `rexian` worker (`REXIAN_CHILD=1`), execute directly within scope, return verifiable evidence (`file:line`, commit SHA, diffs, and verification output), and never invoke `rexian` recursively.
+- Give every delegated worker a self-contained prompt with full context, exact paths, non-overlapping file ownership across concurrent workers, and verification commands. Inspect actual diffs and verification output before claiming completion, not just worker summaries.
 
 # Git workflow
 
-- Isolate independent code tasks in Orca-managed worktrees (`orca worktree create` or `orca orchestration worker-start --worktree new-child|new-top-level`, stored under `$HOME/orca/workspaces/<repo>/<name>`), rather than hand-creating `.worktrees/` directories; explicitly pass `--base-branch <main-checkout-branch>` so task branches start from the main checkout's current branch instead of the repo default branch, and initialize submodules from local gitdirs without network fetches when needed.
+- Isolate independent code tasks in `<repo-parent>/.worktrees/<repo>/<name>` on branch `agent/<name>`, started from the main checkout's current symbolic branch. Ask if `HEAD` is detached. Initialize submodules from local gitdirs without network fetches when needed.
 - Commit verified changes locally on the task branch with scoped single-line Conventional Commit messages; push only when explicitly requested (PRs are user-managed).
-- Merge into the main checkout's base branch when asked or before using changes outside the worktree (submissions, snapshots, deployment, evaluation).
-- Before merging, check main-checkout status and ask on overlapping uncommitted files or conflicts (no unrequested stash, overwrite, or conflict resolution); rebase onto an advanced base branch first and merge with `--ff-only` (never leave merge commits).
-- If unmerged, state the branch, commit, and worktree path and ask whether to merge; after merge or explicit discard, remove the worktree cleanly via `orca worktree rm`, delete the task branch, and prune worktree references.
+- Merge into the main checkout's base branch when asked or before using changes outside the worktree (submissions, snapshots, deployment, and evaluation).
+- Before merging, check main-checkout status and ask on overlapping uncommitted files or conflicts. Do not stash, overwrite, or resolve conflicts without permission. Rebase onto an advanced base branch first and merge with `--ff-only`; never leave merge commits.
+- If unmerged, state the branch, commit, and worktree path and ask whether to merge. After merge or explicit discard, remove the worktree via `git worktree remove`, delete the task branch, and run `git worktree prune`.
 
 # Change boundaries
 
@@ -42,6 +46,11 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 
 # Research records
 
-- Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record or its index.
-- Inside a dispatched Orca worker (prompt carrying Task/Dispatch ID) or any session not explicitly authorized to publish a worklog update, Feishu documents and `INDEX.md` are read-only; return findings to the coordinator, and run the actual `worklog` fetch/plot/lint/write/verify sequence through a single authorized `mac` session or worker (never concurrent writers).
+- Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record. Look up document links in `~/.gemini/memory/worklog-index.md`, falling back to `lark-cli wiki +node-list --as bot` on Research root `JUDDwn3a1iwiXSkp9LMcL9Ysned`.
+- Inside a `rexian` worker (`REXIAN_CHILD=1`) or any session not explicitly authorized to publish a worklog update, Feishu documents are read-only. Return findings to the main session. Run the actual `worklog` fetch, plot, lint, write, and verify sequence from the main `agy` session on `stepmind` as the single writer; never use concurrent writers.
 - Never write experiment reports or report drafts to disk on any local or remote host.
+
+# Memory
+
+- Persistent operational facts live in `~/.gemini/memory/MEMORY.md`, injected once at session start via the `SessionStart` hook and skipped automatically when `REXIAN_CHILD=1`. Longer notes live in `~/.gemini/memory/<topic>.md`, the Feishu index in `~/.gemini/memory/worklog-index.md`, and monthly closed-work notes in `~/.gemini/memory/journal/`.
+- Use `/learn` for durable rules and skills, the `memory` skill for quick fact updates, and the `dream` skill for periodic memory consolidation.

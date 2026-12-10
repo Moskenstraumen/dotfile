@@ -47,6 +47,9 @@ fi
 ensure_real_directory "$PI_ROOT"
 chmod 700 "$PI_ROOT"
 ensure_real_directory "$PI_ROOT/skills/worklog/scripts"
+ensure_real_directory "$PI_ROOT/skills/rexian/scripts"
+ensure_real_directory "$PI_ROOT/skills/memory"
+ensure_real_directory "$PI_ROOT/skills/dream"
 
 log "linking Pi config into $PI_ROOT"
 apply_manifest ${MANIFEST_PI[@]+"${MANIFEST_PI[@]}"}

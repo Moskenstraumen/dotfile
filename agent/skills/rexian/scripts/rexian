@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""Read files, execute deterministic shell checks, or delegate visible Rex workers."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import uuid
+from pathlib import Path
+
+LUA_SCRIPT = Path(__file__).resolve().with_name("rexian.lua")
+
+HOST_PROBE_PY = r"""
+import base64, glob, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
+
+
+
+
+def emit(payload):
+    if payload.get("settled") is True:
+        sys.stdout.write(f"\nREXIAN_{req['envelope_token']}_SETTLED\n")
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(raw).decode("ascii")
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    begin = f"REXIAN_{req['envelope_token']}_BEGIN"
+    end = f"REXIAN_{req['envelope_token']}_END"
+    sys.stdout.write("\n" + begin + "\n" + "\n".join(lines) + "\n" + end + "\n")
+    sys.stdout.flush()
+
+
+def expanded_which(bin_name):
+    extra = [
+        os.path.expanduser("~/.local/bin"),
+        os.path.expanduser("~/.nvm/current/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    extra.extend(sorted(glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin")), reverse=True))
+    cur = os.environ.get("PATH", "")
+    search_path = os.pathsep.join([p for p in [*extra, *cur.split(os.pathsep)] if p])
+    return shutil.which(bin_name, path=search_path)
+
+
+def non_empty_lines(file_path):
+    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+        return [ln for ln in fh.read().splitlines() if ln.strip()]
+
+
+def agy_brain_roots():
+    return [
+        os.path.expanduser("~/.gemini/antigravity-cli/brain"),
+        os.path.expanduser("~/.gemini/antigravity/brain"),
+    ]
+
+
+def agy_lookup_title(conv_id, transcript_path=""):
+    if not conv_id or not re.fullmatch(r"[0-9a-fA-F-]+", conv_id):
+        return ""
+    dbs = []
+    if transcript_path and "/brain/" in transcript_path:
+        dbs.append(transcript_path.split("/brain/")[0] + "/conversation_summaries.db")
+    dbs.extend([
+        os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db"),
+        os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db"),
+    ])
+    for db in dbs:
+        if not os.path.isfile(db):
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
+            cur = con.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1", (conv_id,))
+            row = cur.fetchone()
+            con.close()
+            if row and row[0]:
+                return re.sub(r"\s+", " ", str(row[0])).strip()
+        except Exception:
+            continue
+    return ""
+
+
+def agy_find_transcript(conv_id):
+    if not conv_id:
+        return ""
+    for root in agy_brain_roots():
+        for suffix in ("transcript.jsonl", ".system_generated/logs/transcript.jsonl"):
+            cand = os.path.join(root, conv_id, suffix)
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
+def pi_find_matches(sid):
+    if not sid:
+        return []
+    root = os.path.expanduser("~/.pi/agent/sessions")
+    matches = sorted(glob.glob(os.path.join(root, "*", f"*_{sid}.jsonl")), key=os.path.getmtime, reverse=True)
+    if not matches:
+        matches = sorted(glob.glob(os.path.join(root, "*", f"{sid}.jsonl")), key=os.path.getmtime, reverse=True)
+    return matches
+
+
+def inspect_pi(req):
+    sid = req.get("session_id") or ""
+    baseline = int(req.get("baseline_lines") or 0)
+    baseline_file = req.get("session_file") or ""
+    matches = pi_find_matches(sid)
+    if not matches:
+        return {"found": False, "session_id": sid, "settled": False, "total_lines": 0}
+
+    path = baseline_file if (baseline_file and baseline_file in matches) else matches[0]
+    if matches[0] != path:
+        path = matches[0]
+        baseline = 0
+    elif not baseline_file and baseline > 0 and len(matches) > 1:
+        if any(len(non_empty_lines(other)) == baseline for other in matches[1:]):
+            baseline = 0
+
+    raw_lines = non_empty_lines(path)
+    auto_label_re = re.compile(r"^pi:[0-9a-f]{8}$")
+    last_custom_name = ""
+    last_any_name = ""
+    for ln in raw_lines:
+        try:
+            meta = json.loads(ln)
+        except Exception:
+            continue
+        if meta.get("type") == "session_info":
+            nm = str(meta.get("name") or "").strip()
+            if nm:
+                last_any_name = nm
+                if not auto_label_re.match(nm):
+                    last_custom_name = nm
+    session_name = last_custom_name or last_any_name
+    total = len(raw_lines)
+    if total <= baseline:
+        return {
+            "found": True,
+            "session_id": sid,
+            "session_file": path,
+            "session_name": session_name,
+            "settled": False,
+            "total_lines": total,
+        }
+
+    new_entries = []
+    for ln in raw_lines[baseline:]:
+        try:
+            new_entries.append(json.loads(ln))
+        except Exception:
+            pass
+
+    last_user_idx = -1
+    for i, obj in enumerate(new_entries):
+        if obj.get("type") == "message" and isinstance(obj.get("message"), dict) and obj["message"].get("role") == "user":
+            last_user_idx = i
+
+    if last_user_idx < 0:
+        return {
+            "found": True,
+            "session_id": sid,
+            "session_file": path,
+            "session_name": session_name,
+            "settled": False,
+            "total_lines": total,
+        }
+
+    tail = new_entries[last_user_idx + 1:]
+    active_bg = set()
+    last_wake_or_tool_idx = -1
+    last_assistant = None
+    last_assistant_idx = -1
+    usage_totals = {"input": 0, "output": 0, "totalTokens": 0}
+
+    bg_start_re = re.compile(r"(?:Started (bg\d+);|moved to the background as (bg\d+)\.)")
+    bg_done_re = re.compile(r"^(bg\d+)\s+(?:exited|killed|failed)\b")
+
+    for i, obj in enumerate(tail):
+        t = obj.get("type")
+        if t == "message":
+            msg = obj.get("message") or {}
+            role = msg.get("role")
+            if role == "assistant":
+                last_assistant = msg
+                last_assistant_idx = i
+                u = msg.get("usage") or {}
+                for k in ("input", "output", "totalTokens"):
+                    if isinstance(u.get(k), (int, float)):
+                        usage_totals[k] += int(u[k])
+            elif role == "toolResult":
+                last_wake_or_tool_idx = i
+                details = msg.get("details") or {}
+                if msg.get("toolName") == "bg_run" and isinstance(details, dict) and isinstance(details.get("id"), str) and details["id"].startswith("bg"):
+                    active_bg.add(details["id"])
+                for item in (msg.get("content") or []):
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        for m in bg_start_re.finditer(item.get("text", "")):
+                            active_bg.add(m.group(1) or m.group(2))
+        elif t == "custom_message" and obj.get("customType") == "background-job":
+            last_wake_or_tool_idx = i
+            details = obj.get("details") or {}
+            headline = details.get("headline", "") if isinstance(details, dict) else ""
+            m = bg_done_re.match(headline)
+            if m:
+                active_bg.discard(m.group(1))
+
+    has_tool_call = False
+    reply_parts = []
+    err_msg = ""
+    if last_assistant:
+        stop_reason = str(last_assistant.get("stopReason") or "")
+        if stop_reason == "toolUse":
+            has_tool_call = True
+        elif stop_reason in ("error", "aborted") or last_assistant.get("errorMessage"):
+            err_msg = str(last_assistant.get("errorMessage") or f"pi stopped with {stop_reason}")
+        for item in (last_assistant.get("content") or []):
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "toolCall":
+                has_tool_call = True
+            elif item.get("type") == "text" and item.get("text"):
+                reply_parts.append(item["text"])
+
+    settled = (
+        last_assistant is not None
+        and last_assistant_idx > last_wake_or_tool_idx
+        and not has_tool_call
+        and len(active_bg) == 0
+    )
+
+    return {
+        "found": True,
+        "session_id": sid,
+        "session_file": path,
+        "session_name": session_name,
+        "total_lines": total,
+        "settled": settled,
+        "error": err_msg,
+        "active_bg": sorted(active_bg),
+        "reply": "\n\n".join(reply_parts).strip(),
+        "usage": usage_totals,
+    }
+
+
+def read_full_planner_content(transcript_path, step_index, fallback):
+    full_path = os.path.join(os.path.dirname(transcript_path), "transcript_full.jsonl")
+    if not os.path.isfile(full_path):
+        return fallback
+    try:
+        with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if obj.get("step_index") == step_index and obj.get("type") == "PLANNER_RESPONSE":
+                    return str(obj.get("content") or fallback)
+    except Exception:
+        pass
+    return fallback
+
+
+def inspect_agy(req):
+    sid = req.get("session_id") or ""
+    state_file = req.get("state_file") or ""
+    baseline = int(req.get("baseline_lines") or 0)
+    started_at = float(req.get("started_at") or 0)
+    prompt_sig = str(req.get("prompt_sig") or "").strip()
+    keep_open = bool(req.get("keep_open"))
+
+    state_data = None
+    if state_file and os.path.isfile(state_file):
+        try:
+            with open(state_file, "r", encoding="utf-8", errors="replace") as fh:
+                state_data = json.load(fh)
+        except Exception:
+            state_data = None
+
+    transcript_path = ""
+    if isinstance(state_data, dict):
+        if state_data.get("conversation_id"):
+            sid = str(state_data["conversation_id"])
+        if state_data.get("transcript_path") and os.path.isfile(str(state_data["transcript_path"])):
+            transcript_path = str(state_data["transcript_path"])
+
+    if not transcript_path and sid:
+        transcript_path = agy_find_transcript(sid)
+
+    if not transcript_path and prompt_sig:
+        candidates = []
+        for root in agy_brain_roots():
+            paths = glob.glob(os.path.join(root, "*", "transcript.jsonl"))
+            paths += glob.glob(os.path.join(root, "*", ".system_generated", "logs", "transcript.jsonl"))
+            for p in paths:
+                try:
+                    mt = os.path.getmtime(p)
+                except OSError:
+                    continue
+                if started_at <= 0 or mt >= started_at - 5:
+                    candidates.append((mt, p))
+        candidates.sort(reverse=True)
+        for _, cand in candidates[:12]:
+            try:
+                lines = non_empty_lines(cand)
+                if any(prompt_sig in line for line in lines[:20]):
+                    transcript_path = cand
+                    sid = cand.split("/brain/", 1)[1].split("/", 1)[0]
+                    break
+            except Exception:
+                continue
+
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return {"found": False, "session_id": sid, "settled": False, "total_lines": 0}
+
+    raw_lines = non_empty_lines(transcript_path)
+    total = len(raw_lines)
+    session_name = agy_lookup_title(sid, transcript_path)
+
+    if total <= baseline:
+        return {
+            "found": True,
+            "session_id": sid,
+            "session_file": transcript_path,
+            "session_name": session_name,
+            "settled": False,
+            "total_lines": total,
+        }
+
+    new_entries = []
+    for ln in raw_lines[baseline:]:
+        try:
+            new_entries.append(json.loads(ln))
+        except Exception:
+            pass
+
+    last_user_idx = -1
+    for i, obj in enumerate(new_entries):
+        if obj.get("source") == "USER_EXPLICIT" and obj.get("type") == "USER_INPUT":
+            last_user_idx = i
+
+    if last_user_idx < 0:
+        return {
+            "found": True,
+            "session_id": sid,
+            "session_file": transcript_path,
+            "session_name": session_name,
+            "settled": False,
+            "total_lines": total,
+        }
+
+    tail = new_entries[last_user_idx + 1:]
+    last_planner = None
+    last_planner_idx = -1
+    last_other_idx = -1
+    active_bg_tasks = set()
+    usage_totals = {"input": 0, "cached": 0, "output": 0}
+
+    bg_start_re = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
+    bg_done_re = re.compile(r'Task id "([^"]+)" finished with result:|killed task "([^"]+)"')
+
+    for i, obj in enumerate(tail):
+        t = obj.get("type")
+        src = obj.get("source")
+        if src == "MODEL" and t == "PLANNER_RESPONSE":
+            last_planner = obj
+            last_planner_idx = i
+            for src_k, dst_k in (("input_tokens", "input"), ("cache_read_tokens", "cached"), ("output_tokens", "output")):
+                if isinstance(obj.get(src_k), (int, float)):
+                    usage_totals[dst_k] += int(obj[src_k])
+        elif t in ("GENERIC", "SYSTEM_MESSAGE", "USER_INPUT"):
+            last_other_idx = i
+            txt = str(obj.get("content") or "")
+            for m in bg_start_re.finditer(txt):
+                active_bg_tasks.add(m.group(1))
+            for m in bg_done_re.finditer(txt):
+                active_bg_tasks.discard(m.group(1) or m.group(2))
+
+    planner_final = False
+    reply_text = ""
+    if last_planner is not None and len(active_bg_tasks) == 0:
+        tcalls = last_planner.get("tool_calls") or []
+        if (
+            last_planner.get("status") == "DONE"
+            and len(tcalls) == 0
+            and last_planner_idx > last_other_idx
+        ):
+            planner_final = True
+            reply_text = str(last_planner.get("content") or "")
+            if "content" in (last_planner.get("truncated_fields") or []):
+                reply_text = read_full_planner_content(
+                    transcript_path,
+                    last_planner.get("step_index"),
+                    reply_text,
+                )
+
+    try:
+        quiet_sec = time.time() - os.path.getmtime(transcript_path)
+    except OSError:
+        quiet_sec = 0.0
+
+    if isinstance(state_data, dict) and (not state_data.get("conversation_id") or state_data.get("conversation_id") == sid):
+        st_name = str(state_data.get("agent_state") or "")
+        bg_cnt = int(state_data.get("task_count") or 0)
+        sub_cnt = int(state_data.get("running_subagents") or 0)
+        if st_name == "idle" and bg_cnt == 0 and sub_cnt == 0:
+            runtime_idle = True
+        elif st_name not in ("working", "thinking", "running") and bg_cnt == 0 and sub_cnt == 0 and quiet_sec >= 1.2:
+            runtime_idle = True
+        else:
+            runtime_idle = False
+    else:
+        runtime_idle = quiet_sec >= 1.2
+
+    settled = bool(planner_final and runtime_idle)
+    if settled and not keep_open and state_file:
+        try:
+            os.unlink(state_file)
+        except OSError:
+            pass
+
+    return {
+        "found": True,
+        "session_id": sid,
+        "session_file": transcript_path,
+        "session_name": session_name,
+        "total_lines": total,
+        "settled": settled,
+        "reply": reply_text.strip(),
+        "usage": usage_totals,
+    }
+
+
+req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+action = req["action"]
+max_bytes = int(req.get("max_bytes") or 262144)
+
+if action == "exec":
+    cmd = req["cmd"]
+    timeout_sec = int(req.get("timeout_sec") or 0) or None
+    try:
+        proc = subprocess.Popen(
+            ["zsh", "-lc", cmd], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+        out_b, err_b = proc.communicate(timeout=timeout_sec)
+        out_trunc = len(out_b) > max_bytes
+        err_trunc = len(err_b) > max_bytes
+        emit({
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout_b64": base64.b64encode(out_b[:max_bytes]).decode("ascii"),
+            "stderr_b64": base64.b64encode(err_b[:max_bytes]).decode("ascii"),
+            "stdout_total": len(out_b),
+            "stderr_total": len(err_b),
+            "truncated": out_trunc or err_trunc,
+        })
+    except subprocess.TimeoutExpired as exc:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out_b, err_b = proc.communicate()
+        emit({
+            "ok": False,
+            "exit_code": 124,
+            "error": f"command timed out after {timeout_sec}s",
+            "stdout_b64": base64.b64encode(out_b[:max_bytes]).decode("ascii"),
+            "stderr_b64": base64.b64encode(err_b[:max_bytes]).decode("ascii"),
+            "stdout_total": len(out_b),
+            "stderr_total": len(err_b),
+            "truncated": len(out_b) > max_bytes or len(err_b) > max_bytes,
+        })
+elif action == "read":
+    specs = req["specs"]
+    max_lines = max(1, int(req.get("max_lines") or 200))
+    raw_mode = bool(req.get("raw"))
+    items = []
+    all_ok = True
+    for sp in specs:
+        rel_or_abs = os.path.expanduser(sp["path"])
+        p = os.path.abspath(rel_or_abs)
+        if not os.path.exists(p):
+            all_ok = False
+            items.append({"path": sp["path"], "resolved": p, "ok": False, "error": "file not found"})
+            continue
+        if os.path.isdir(p):
+            all_ok = False
+            items.append({"path": sp["path"], "resolved": p, "ok": False, "error": "path is a directory"})
+            continue
+        with open(p, "rb") as fh:
+            sample = fh.read(4096)
+            if b"\x00" in sample:
+                all_ok = False
+                items.append({
+                    "path": sp["path"],
+                    "resolved": p,
+                    "ok": False,
+                    "error": f"binary file ({os.path.getsize(p)} bytes)",
+                })
+                continue
+            fh.seek(0)
+            data = fh.read()
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        total = len(lines)
+        s_line = sp.get("start")
+        e_line = sp.get("end")
+        explicit_range = s_line is not None or e_line is not None
+        start = max(1, int(s_line) if s_line is not None else 1)
+        if e_line is not None:
+            end = min(total, max(start, int(e_line)))
+            line_trunc = False
+        elif raw_mode and not explicit_range:
+            end = total
+            line_trunc = False
+        else:
+            end = min(total, start + max_lines - 1)
+            line_trunc = end < total
+
+        selected = lines[start - 1:end] if total > 0 and start <= total else []
+        chunk = "".join(selected)
+        chunk_b = chunk.encode("utf-8")
+        byte_trunc = len(chunk_b) > max_bytes
+        if byte_trunc:
+            chunk_b = chunk_b[:max_bytes]
+        items.append({
+            "path": sp["path"],
+            "resolved": p,
+            "ok": True,
+            "total_lines": total,
+            "start": start if total > 0 else 0,
+            "end": (start + len(selected) - 1) if selected else 0,
+            "line_truncated": line_trunc,
+            "byte_truncated": byte_trunc,
+            "content_b64": base64.b64encode(chunk_b).decode("ascii"),
+        })
+    emit({"ok": all_ok, "exit_code": 0 if all_ok else 1, "items": items})
+elif action == "baseline":
+    harness = req["harness"]
+    sid = req.get("session_id") or ""
+    bin_path = expanded_which(harness)
+    if not bin_path:
+        emit({"ok": False, "bin_found": False, "harness": harness})
+        sys.exit(0)
+    if not sid:
+        emit({"ok": True, "bin_found": True, "bin_path": bin_path, "found": False, "baseline_lines": 0})
+        sys.exit(0)
+    if harness == "pi":
+        info = inspect_pi({"session_id": sid, "baseline_lines": 0})
+    else:
+        info = inspect_agy({"session_id": sid, "baseline_lines": 0})
+    emit({
+        "ok": True,
+        "bin_found": True,
+        "bin_path": bin_path,
+        "found": bool(info.get("found")),
+        "session_id": info.get("session_id") or sid,
+        "session_file": info.get("session_file") or "",
+        "session_name": info.get("session_name") or "",
+        "baseline_lines": int(info.get("total_lines") or 0),
+    })
+elif action == "inspect":
+    harness = req["harness"]
+    if harness == "pi":
+        emit(inspect_pi(req))
+    else:
+        emit(inspect_agy(req))
+"""
+
+PROBE_SOURCE = textwrap.dedent(HOST_PROBE_PY).strip()
+
+
+HARNESS_DEFAULTS = {
+    "pi": ("modelproxy/gpt-6.1-sol-coding", "high"),
+    "agy": ("gemini-4-neon", "high"),
+}
+
+
+def detect_self_host() -> str:
+    override = os.environ.get("REXIAN_SELF_HOST", "").strip().lower()
+    if override:
+        return override
+    if sys.platform == "darwin":
+        return "mac"
+    if Path("/mnt/cpfs/xuyucheng-fileset").is_dir():
+        return "ali"
+    if Path("/data/projects").is_dir():
+        return "stepmind"
+    return "local"
+
+
+SELF_HOST = detect_self_host()
+
+
+def rex_prefix(host: str) -> list[str]:
+    return ["rex"] if host in ("", "local", SELF_HOST) else ["rex", "-S", host]
+
+
+def default_cwd(host: str) -> str:
+    return {
+        "ali": "/mnt/cpfs/xuyucheng-fileset",
+        "stepmind": "/data/projects",
+    }.get(host, os.getcwd())
+
+
+def rex_json(host: str, argv: list[str]) -> dict:
+    result = subprocess.run([*rex_prefix(host), *argv], capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout).strip() or f"rex exited {result.returncode}")
+    return json.loads(result.stdout)
+
+
+def resolve_rex_session(host: str, selector: str = "") -> str:
+    listing = rex_json(host, ["do", "-e", 'return rex.call("session.list")'])
+    sessions = listing.get("sessions") or []
+    if selector:
+        for session in sessions:
+            if selector in (session["session_id"], session.get("label")):
+                return session["session_id"]
+        raise RuntimeError(f"Rex session not found on {host}: {selector}")
+    if sessions:
+        return sessions[0]["session_id"]
+    return rex_json(host, ["do", "-e", 'local r,e=rex.call("session.create",{label="work"}); if e then error(e,0) end; return r'])["session_id"]
+
+
+def run_lua(host: str, payload: dict) -> dict:
+    # -s is essential on API 37: attach alone leaves rex.exec.session without
+    # an execution context, and its options do not accept session_id.
+    sid = resolve_rex_session(host, payload.get("rex_session") or "")
+    with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as stream:
+        json.dump(payload, stream, ensure_ascii=False)
+        path = stream.name
+    try:
+        return rex_json(host, ["do", "-s", sid, str(LUA_SCRIPT), "--args", "@" + path])
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def encode_req(req: dict) -> str:
+    return base64.b64encode(json.dumps(req, ensure_ascii=False).encode()).decode("ascii")
+
+
+def envelope_request(req: dict) -> dict:
+    return {**req, "envelope_token": uuid.uuid4().hex}
+
+
+def decode_envelope(raw: str, token: str) -> dict:
+    begin, end = f"REXIAN_{token}_BEGIN", f"REXIAN_{token}_END"
+    start = raw.rfind(begin)
+    stop = raw.rfind(end)
+    if start < 0 or stop <= start:
+        raise RuntimeError("missing Rex probe envelope; startup or probe failed:\n" + raw[-4096:])
+    encoded = re.sub(r"\s+", "", raw[start + len(begin):stop])
+    return json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
+
+
+def host_probe(args, req: dict, timeout: int = 30) -> dict:
+    request = envelope_request(req)
+    # JSON and nested base64 expand the requested bytes; leave ample metadata
+    # room and never try to decode a partial envelope.
+    count = max(1, len(request.get("specs") or []))
+    envelope_limit = max(16_777_216, args.max_bytes * count * 4 + 65_536)
+    result = run_lua(args.host, {
+        "mode": "exec_session", "host": args.host,
+        "rex_session": args.rex_session or "", "cwd": args.cwd,
+        "timeout_sec": timeout + 5, "max_bytes": envelope_limit,
+        "py_driver": PROBE_SOURCE, "req_b64": encode_req(request),
+    })
+    if not result.get("ok") or result.get("truncated"):
+        raise RuntimeError(f"Rex probe {result.get('state')}, exit={result.get('exit_code')}, truncated={result.get('truncated')}:\n{result.get('raw', '')[-4096:]}")
+    return decode_envelope(result.get("raw") or "", request["envelope_token"])
+
+
+RANGE_RE = re.compile(r"^([1-9]\d*)(?:-([1-9]\d*))?$")
+
+
+def parse_read_spec(spec: str) -> dict:
+    path, colon, suffix = spec.rpartition(":")
+    match = RANGE_RE.fullmatch(suffix) if colon else None
+    if match and path:
+        start = int(match[1])
+        end = int(match[2]) if match[2] else None
+        if end is not None and end < start:
+            raise ValueError(f"invalid line range: {spec}")
+        return {"path": path, "start": start, "end": end}
+    return {"path": spec, "start": None, "end": None}
+
+
+def handle_command(args) -> int:
+    if args.exec_cmd is not None:
+        request = {"action": "exec", "cmd": args.exec_cmd,
+                   "timeout_sec": args.timeout or 0, "max_bytes": args.max_bytes}
+    else:
+        request = {"action": "read", "specs": [parse_read_spec(s) for s in args.read_specs],
+                   "max_lines": args.max_lines, "max_bytes": args.max_bytes, "raw": args.raw}
+    inner = host_probe(args, request, timeout=args.timeout if args.timeout > 0 else 2_147_483_647)
+    if args.json:
+        print(json.dumps(inner, ensure_ascii=False, indent=2))
+    elif args.exec_cmd is not None:
+        if not args.raw:
+            print(f"[rexian] host={args.host} mode=exec cwd={args.cwd} exit={inner.get('exit_code')} truncated={inner.get('truncated', False)}")
+            print("---")
+        for key, stream in (("stdout_b64", sys.stdout), ("stderr_b64", sys.stderr)):
+            data = base64.b64decode(inner.get(key) or "")
+            stream.flush()
+            stream.buffer.write(data)
+            stream.buffer.flush()
+        if inner.get("error"):
+            print(inner["error"], file=sys.stderr)
+    else:
+        for item in inner.get("items") or []:
+            if not item.get("ok"):
+                print(f"[rexian] {item['path']}: {item.get('error')}", file=sys.stderr)
+                continue
+            content = base64.b64decode(item.get("content_b64") or "")
+            if args.raw:
+                sys.stdout.flush()
+                sys.stdout.buffer.write(content)
+                sys.stdout.buffer.flush()
+                continue
+            print(f"=== {item['path']} (lines {item['start']}-{item['end']} of {item['total_lines']}) ===")
+            for number, line in enumerate(content.decode("utf-8", errors="replace").splitlines(), item["start"]):
+                print(f"{number:>6}\t{line}")
+            if item.get("line_truncated"):
+                print(f"[more lines available; read {item['path']}:{item['end'] + 1}-{min(item['total_lines'], item['end'] + args.max_lines)}]")
+            if item.get("byte_truncated"):
+                print(f"[truncated at {args.max_bytes} bytes]")
+    code = int(inner.get("exit_code") or (0 if inner.get("ok") else 1))
+    return code if code >= 0 else 128 - code
+
+
+def worker_command(args, prompt: str, job_id: str, session_id: str, baseline: dict, label: str) -> list[str]:
+    boot = (
+        "unset ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID "
+        "ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_SOURCE_METADATA PI_CODING_AGENT_DIR; "
+        'export PATH="$HOME/.local/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:$PATH" '
+        'REXIAN_CHILD=1 REXIAN_JOB_ID="$2" REXIAN_STATE_FILE="$3" REXIAN_TTY="$(tty 2>/dev/null || true)"; '
+    )
+    if args.harness == "pi":
+        boot += 'export PI_PROGRAM_STATUS=1; cd -- "$1" && shift 3 && exec "$@"'
+    else:
+        boot += 'export AGY_CLI_DISABLE_AUTO_UPDATE=true GODEBUG=http2client=0; cd -- "$1" && shift 3 && exec "$@"'
+    command = ["zsh", "-lc", boot, "rexian-" + args.harness, args.cwd, job_id,
+               f"/tmp/rexian-state-{job_id}.json", baseline["bin_path"]]
+    model = args.model or HARNESS_DEFAULTS[args.harness][0]
+    effort = args.effort or HARNESS_DEFAULTS[args.harness][1]
+    if args.harness == "pi":
+        command += ["--session", baseline["session_file"]] if baseline.get("session_file") else ["--session-id", session_id]
+        command += ["--name", label, "--model", model, "--thinking", effort, "--", prompt]
+    else:
+        command += ["--dangerously-skip-permissions"]
+        if session_id:
+            command += ["-r", session_id]
+        command += ["--model", model, "--effort", effort, "-i", prompt]
+    return command
+
+
+def print_worker(result: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"[rexian] host={result['host']} harness={result['harness']} state={result['state']} name={result['label']} session_id={result.get('session_id') or 'pending'}")
+        print(f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} block_id={result['block_id']} job_id={result['job_id']} kept_open={result['kept_open']}")
+        if result.get("message"):
+            print(result["message"])
+        print("---")
+        print(result.get("reply") or result.get("screen") or "")
+    return 0 if result.get("ok") else 1
+
+
+def handle_worker(args) -> int:
+    if args.attach_block:
+        sid = args.session_id or (args.job_id if args.harness == "pi" else "")
+        job_id = args.job_id or ""
+        label = args.name or f"{args.harness}:attach"
+        baseline = {}
+        started_at = time.time() - 60
+        prompt_sig = ""
+        rex_sid = resolve_rex_session(args.host, args.rex_session or "")
+        wid, bid = args.attach_window, args.attach_block
+    else:
+        prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+        if not prompt.strip():
+            raise ValueError("non-empty prompt required via --prompt or stdin")
+        baseline = host_probe(args, {"action": "baseline", "harness": args.harness,
+                                     "session_id": args.session_id or ""})
+        if not baseline.get("bin_found"):
+            raise RuntimeError(f"{args.harness} is not installed on {args.host}")
+        if args.session_id and not baseline.get("found"):
+            raise RuntimeError(f"{args.harness} session not found on {args.host}: {args.session_id}")
+        label = args.name or baseline.get("session_name")
+        if not label:
+            if args.session_id:
+                label = f"{Path(args.cwd).name}:{args.session_id[:8]}"
+            else:
+                raise ValueError("--name is required for a new worker")
+        job_id = args.job_id or str(uuid.uuid4())
+        sid = args.session_id or (job_id if args.harness == "pi" else "")
+        started_at = time.time()
+        prompt_sig = prompt.strip().splitlines()[0][:120]
+        started = run_lua(args.host, {
+            "mode": "start", "host": args.host, "rex_session": args.rex_session or "",
+            "cwd": args.cwd, "label": label, "idempotency_key": f"rexian-{job_id}",
+            "command": worker_command(args, prompt, job_id, sid, baseline, label),
+        })
+        rex_sid, wid, bid = started["rex_session_id"], started["window_id"], started["block_id"]
+        print(f"[rexian] started host={args.host} rex_session_id={rex_sid} window_id={wid} block_id={bid} job_id={job_id}", file=sys.stderr, flush=True)
+
+    deadline = time.time() + args.timeout if args.timeout > 0 else None
+    reconnect_attempts = 0
+    request = envelope_request({
+        "action": "inspect", "harness": args.harness, "session_id": sid,
+        "session_file": baseline.get("session_file") or "",
+        "baseline_lines": baseline.get("baseline_lines") or 0,
+        "state_file": f"/tmp/rexian-state-{job_id}.json" if job_id else "",
+        "started_at": started_at, "prompt_sig": prompt_sig, "keep_open": args.keep_open,
+    })
+    result = {"host": args.host, "harness": args.harness, "label": label,
+              "session_id": sid, "rex_session_id": rex_sid,
+              "window_id": wid, "block_id": bid, "job_id": job_id}
+    while True:
+        if deadline is not None and time.time() >= deadline:
+            return print_worker({**result, "ok": False, "state": "timeout", "kept_open": True,
+                                 "message": f"timed out after {args.timeout}s; worker remains open, reattach with these IDs"}, args.json)
+        seconds = min(180, max(1, deadline - time.time())) if deadline else 180
+        try:
+            snap = run_lua(args.host, {
+                "mode": "wait", "host": args.host, "rex_session": rex_sid,
+                "window_id": wid, "block_id": bid, "py_driver": PROBE_SOURCE,
+                "inspect_req_b64": encode_req(request),
+                "settled_marker": f"REXIAN_{request['envelope_token']}_SETTLED",
+                "slice_sec": seconds, "keep_open": args.keep_open, "started_at": int(started_at),
+            })
+            reconnect_attempts = 0
+        except Exception as exc:
+            # Reconnect only after transport errors, to the same window. A
+            # deterministic script or probe failure is not a reconnect request.
+            transient = any(word in str(exc).lower() for word in (
+                "connection", "broken pipe", "eof", "unavailable", "read tcp",
+                "write tcp", "deadline exceeded", "request timeout", "ssh:",
+                "stream is closed", "server is not running",
+            ))
+            if not transient:
+                return print_worker({**result, "ok": False, "state": "error", "kept_open": True,
+                                     "message": str(exc)}, args.json)
+            # Never retry a failed worker or silently launch a replacement.
+            reconnect_attempts += 1
+            delay = min(10, 2 * reconnect_attempts)
+            if deadline:
+                delay = min(delay, max(0, deadline - time.time()))
+            print(f"[rexian] reconnecting to {args.host}: {exc}", file=sys.stderr, flush=True)
+            time.sleep(delay)
+            continue
+        wid = snap.get("window_id") or wid
+        result["window_id"] = wid
+        try:
+            info = decode_envelope(snap["probe_raw"], request["envelope_token"]) if snap.get("probe_raw") else {}
+        except (ValueError, RuntimeError) as exc:
+            return print_worker({**result, "ok": False, "state": "error",
+                                 "kept_open": not snap.get("closed"), "message": str(exc)}, args.json)
+        if info.get("session_id"):
+            result["session_id"] = request["session_id"] = info["session_id"]
+        if info.get("session_file"):
+            request["session_file"] = info["session_file"]
+            result["session_file"] = info["session_file"]
+        result.update(reply=info.get("reply") or "", usage=info.get("usage"))
+        # Authentication takes precedence even when the transcript has an error.
+        if snap.get("auth_needed"):
+            return print_worker({**result, "ok": False, "state": "auth_required", "kept_open": True,
+                                 "screen": snap.get("screen"), "message": "authenticate in the existing Rex window, then reattach"}, args.json)
+        if snap.get("state") == "window_closed":
+            return print_worker({**result, "ok": False, "state": "window_closed", "kept_open": False,
+                                 "message": snap.get("message")}, args.json)
+        if info.get("settled"):
+            error = info.get("error") or ""
+            return print_worker({**result, "ok": not error, "state": "error" if error else "done",
+                                 "kept_open": args.keep_open, "message": error or None}, args.json)
+        if snap.get("exited") or snap.get("osc_state") in ("error", "failed"):
+            return print_worker({**result, "ok": False, "state": "exited" if snap.get("exited") else "error",
+                                 "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
+                                 "screen": snap.get("screen"),
+                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"}, args.json)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", choices=("stepmind", "ali", "mac", "local"), default=SELF_HOST,
+                        help="target Rex host (default: detected self host)")
+    parser.add_argument("--cwd", help="working directory on the target host")
+    parser.add_argument("--name", help="visible window label; required for a new worker")
+    parser.add_argument("--prompt", help="worker prompt (otherwise read stdin)")
+    parser.add_argument("--harness", choices=("pi", "agy"), default="pi")
+    parser.add_argument("--session-id", help="existing harness session ID to resume")
+    parser.add_argument("--model", default="", help="model override; default pi=modelproxy/gpt-6.1-sol-coding, agy=gemini-4-neon")
+    parser.add_argument("--effort", default="", help="reasoning effort (default: high)")
+    parser.add_argument("--rex-session", help="target Rex session ID or label")
+    parser.add_argument("--keep-open", action="store_true", help="keep the visible worker window after completion")
+    parser.add_argument("--attach-window", default="", help="worker window ID to reattach")
+    parser.add_argument("--attach-block", default="", help="worker block ID to reattach")
+    parser.add_argument("--job-id", default="", help="job UUID, also used to recover transcript/state on reattach")
+    parser.add_argument("--close-window", help="close this Rex window only")
+    parser.add_argument("--read", dest="read_specs", action="append", metavar="PATH[:START-END]")
+    parser.add_argument("--exec", dest="exec_cmd", metavar="SHELL_CMD")
+    parser.add_argument("--timeout", type=int, help="seconds; default 14400 for workers, 60 for read/exec; 0=unlimited")
+    parser.add_argument("--max-lines", type=int, default=200)
+    parser.add_argument("--max-bytes", type=int, default=262144)
+    parser.add_argument("--raw", action="store_true", help="raw read/exec bytes, without headers")
+    parser.add_argument("--json", action="store_true", help="machine-readable result")
+    args = parser.parse_args()
+    if os.environ.get("REXIAN_CHILD") == "1":
+        parser.error("nested rexian execution is forbidden inside a rexian worker")
+    if args.timeout is not None and args.timeout < 0:
+        parser.error("--timeout must be nonnegative")
+    if args.max_lines <= 0 or args.max_bytes <= 0:
+        parser.error("--max-lines and --max-bytes must be positive")
+    modes = [bool(args.read_specs), args.exec_cmd is not None, bool(args.close_window), bool(args.attach_block)]
+    if sum(modes) > 1:
+        parser.error("--read, --exec, --close-window, and --attach-block are mutually exclusive")
+    if (args.read_specs or args.exec_cmd is not None or args.close_window or args.attach_block) and args.prompt is not None:
+        parser.error("--prompt is only valid for worker dispatch")
+    if args.attach_window and not args.attach_block:
+        parser.error("--attach-window requires --attach-block")
+    if args.job_id:
+        try:
+            uuid.UUID(args.job_id)
+        except ValueError:
+            parser.error("--job-id must be a UUID")
+    args.cwd = args.cwd or default_cwd(args.host)
+    if args.timeout is None:
+        args.timeout = 60 if args.read_specs or args.exec_cmd is not None else 14400
+    try:
+        if args.close_window:
+            result = run_lua(args.host, {"mode": "close_window", "host": args.host,
+                                        "rex_session": args.rex_session or "", "window_id": args.close_window})
+            print(json.dumps(result, indent=2) if args.json else f"closed {result['window_id']}")
+            return 0
+        if args.read_specs or args.exec_cmd is not None:
+            return handle_command(args)
+        return handle_worker(args)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"[rexian] {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("[rexian] interrupted; any dispatched worker remains in its existing Rex window", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

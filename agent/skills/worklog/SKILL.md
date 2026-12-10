@@ -8,17 +8,17 @@ description: >-
 
 # worklog
 
-本 Skill 是飞书研究记录的唯一规范、模版与工具源；目录与任务文档链接维护在同目录 [INDEX.md](./INDEX.md)。
+本 Skill 是飞书研究记录的唯一规范、模版与工具源；目录与任务文档链接缓存维护在 `stepmind` 的 `~/.gemini/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。
 
 ## 1. 执行顺序（写入前必走）
 
 1. **权限与身份检查**
-   - 处于 Orca 派发的 worker 会话（prompt 携带 Task/Dispatch ID）时，飞书文档与 `INDEX.md` 均为只读；禁止写入，须把一手证据与结论返回协调者统一记录。
+   - 处于 `rexian` worker 会话（`REXIAN_CHILD=1`）时，飞书文档均为只读；禁止写入，须把一手证据与结论返回 `stepmind` 的主 `agy` 会话，由该会话作为唯一写入者统一记录。
    - 全部飞书读写显式传 `--as bot`；权限失败时立即停止并如实报告，禁止静默回退到 `--as user`。
    - 禁止把实验报告或草稿写入本地或远端磁盘（CLI 瞬时临时 PNG 与载荷须在当次操作完成后立即删除；正常训练日志、数据与 checkpoint 不受此限）。
 2. **定位目标文档**
-   - 查阅 [INDEX.md](./INDEX.md)。每个 task setting 仅维护一篇长期文档（跨分区、跨队列、跨日期复用，相关记录用链接关联），标题直接用 task setting 名称，不带日期、方法或 run ID。
-   - 仅在枚举确认目标 task setting 不存在时新建文档，并同步回填 [INDEX.md](./INDEX.md)。
+   - 查阅 `stepmind` 的 `~/.gemini/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。每个 task setting 仅维护一篇长期文档（跨分区、跨队列、跨日期复用，相关记录用链接关联），标题直接用 task setting 名称，不带日期、方法或 run ID。
+   - 仅在枚举确认目标 task setting 不存在时新建文档，并同步回填 `~/.gemini/memory/worklog-index.md`。
 3. **涉及训练时先出图**
    - 本次包含训练且存在 TensorBoard 事件目录时，先在 `ali` 运行 [scripts/plot_dynamics.py](./scripts/plot_dynamics.py) 生成对齐 TensorBoard 置顶指标的 PNG 与标量摘要（见第 4 节）。
 4. **局部读取目标文档**

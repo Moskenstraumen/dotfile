@@ -6,6 +6,8 @@ avoiding container/CPFS statvfs zero-free-space rejections (e.g., on ali) while
 performing atomic per-file replacement on every host.
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import concurrent.futures

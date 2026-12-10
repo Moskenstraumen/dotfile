@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Inject operational memory once at SessionStart; never block session startup."""
 
+from __future__ import annotations
+
 import json
 import os
 import sys

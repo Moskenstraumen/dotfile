@@ -9,6 +9,12 @@ Use `scripts/rexian` from this skill directory. With agy it is installed at `~/.
 
 ## Choose a host and mode
 
+| Need | Route | Why |
+| :--- | :--- | :--- |
+| Local read-only inspections (`read_file`, `git status`, `git diff`, `git log`), Feishu `worklog`, `~/.gemini/memory/`, post-review merges, or trivial few-line edits | Direct in main `agy` | Single-turn or coordinator-owned work with no worker overhead |
+| Cross-host file slices (`path:start-end`), status checks, or post-delegation `git diff` verification | Synchronous `rexian --read` or `rexian --exec` (`WaitMsBeforeAsync: 5000` to `10000`) | Zero LLM tokens, sub-second startup, exact bytes |
+| Code implementation, multi-file edits or refactoring, isolated worktree Git operations, build, test, or debug loops, multi-turn codebase investigations, parallel tasks, or cross-host multi-step work (on both local and remote hosts) | Async interactive `rexian` worker (`WaitMsBeforeAsync: 500` in `agy`, `bg_run` in standalone `pi`) | Defaults to `pi` (`modelproxy/gpt-6.1-sol-coding`, `high`), runs in a visible Rex window, and returns a settled summary |
+
 `--host` accepts `stepmind`, `ali`, `mac`, or `local`. It defaults to `REXIAN_SELF_HOST` when set; otherwise Darwin selects `mac`, the CPFS workspace selects `ali`, `/data/projects` selects `stepmind`, and other hosts select `local`. Commands for the detected self host or `local` use local Rex; other hosts use `rex -S HOST`.
 
 Set `--cwd` to a path on the target host. It defaults to `/mnt/cpfs/xuyucheng-fileset` on `ali`, `/data/projects` on `stepmind`, and the caller's current directory elsewhere. Use `--rex-session ID_OR_LABEL` to select a specific Rex session. Otherwise Rexian uses the first existing session, creating `work` only if none exists.
@@ -27,10 +33,30 @@ scripts/rexian --host stepmind --cwd /data/projects --exec 'git status --short'
 
 ### Interactive workers
 
+Launch interactive workers asynchronously so the main session stays responsive and parallel workers run concurrently:
+
+- From `agy`: invoke `run_command` with `WaitMsBeforeAsync: 500`, then wait for the completion notification instead of polling.
+- From standalone `pi`: invoke `bg_run`.
+
 ```sh
-scripts/rexian --host stepmind --cwd /data/projects --name inspect-deployment --prompt 'Inspect the specified deployment configuration, make no changes, and return file:line evidence.'
+# Local code edit in an isolated worktree (defaults to pi with modelproxy/gpt-6.1-sol-coding, high)
+scripts/rexian --host local --cwd /data/projects/steptron --name fix-rollout-mask <<'EOF'
+Create worktree /data/projects/.worktrees/steptron/fix-rollout-mask on branch agent/fix-rollout-mask from the current main-checkout branch.
+Modify only <exact paths> to <goal>, keep docs and repository tests untouched, run <verification command> outside the repo, and commit locally with a Conventional Commit message.
+Return file:line root-cause findings, commit SHA, git show --stat, and full verification output.
+EOF
+
+# Remote code edit or multi-step investigation on ali (default pi)
+scripts/rexian --host ali --cwd /mnt/cpfs/xuyucheng-fileset/projects/steptron --name rl-config-refactor <<'EOF'
+Inspect <paths>, implement <change> in an isolated worktree, verify with <command>, and commit on agent/rl-config-refactor.
+Return commit SHA, git show --stat, and verification output.
+EOF
+
+# Explicit agy worker when needed
 scripts/rexian --host ali --cwd /mnt/cpfs/xuyucheng-fileset --name inspect-training --harness agy < prompt.txt
-scripts/rexian --host mac --cwd /path/to/repo --session-id UUID --prompt 'Continue the previous investigation.'
+
+# Resume an existing worker session
+scripts/rexian --host mac --cwd /Users/moskenstraumen/Documents/Work/step --session-id UUID --prompt 'Address the review feedback and rerun verification.'
 ```
 
 New workers require `--name`. A resumed session uses its existing name unless overridden. Prompts come from `--prompt` or stdin. Give every worker full context, exact paths, non-overlapping file ownership, and verification commands. Inspect returned diffs and actual verification output, not just the summary.

@@ -16,18 +16,60 @@ import textwrap
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 LUA_SCRIPT = Path(__file__).resolve().with_name("rexian.lua")
+BRIDGE_SCRIPT = Path(__file__).resolve().with_name("rexian-ask-user-bridge.ts")
 
 HOST_PROBE_PY = r"""
-import base64, glob, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
+from __future__ import annotations
+
+import base64, glob, hashlib, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
 
 
+def rexian_runtime_dir():
+    runtime_dir = f"/tmp/rexian-{os.getuid()}"
+    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+    return runtime_dir
+
+
+def pi_bridge_sock_path(job_id):
+    return os.path.join(rexian_runtime_dir(), f"pi-{job_id}.sock")
+
+
+def bridge_rpc(sock_path, req_obj, timeout=2.0):
+    try:
+        deadline = time.monotonic() + timeout
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(sock_path)
+            client.sendall((json.dumps(req_obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            data = bytearray()
+            while b"\n" not in data:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("bridge response timed out")
+                client.settimeout(remaining)
+                chunk = client.recv(65536)
+                if not chunk:
+                    raise ValueError("bridge closed without a JSON response")
+                data.extend(chunk)
+                if len(data) > 1048576:
+                    raise ValueError("bridge response too large")
+            result = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+            if not isinstance(result, dict):
+                raise ValueError("bridge response must be a JSON object")
+            return result
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "code": "bridge_unavailable", "reason": str(exc)}
 
 
 def emit(payload):
     if payload.get("settled") is True:
         sys.stdout.write(f"\nREXIAN_{req['envelope_token']}_SETTLED\n")
+    if payload.get("blocked") is True:
+        sys.stdout.write(f"\nREXIAN_{req['envelope_token']}_BLOCKED\n")
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     b64 = base64.b64encode(raw).decode("ascii")
     lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
@@ -108,13 +150,86 @@ def pi_find_matches(sid):
     return matches
 
 
+def normalize_questions(questions):
+    normalized = []
+    for idx, question in enumerate(questions):
+        if not isinstance(question, dict):
+            continue
+        options = []
+        for oi, option in enumerate(question.get("options") or []):
+            if isinstance(option, dict):
+                options.append({
+                    "index": oi, "label": option.get("label") or "",
+                    "description": option.get("description") or "",
+                    "preview": option.get("preview") or "",
+                })
+        normalized.append({
+            "index": idx, "header": question.get("header") or "",
+            "question": question.get("question") or "",
+            "multiSelect": bool(question.get("multiSelect")), "options": options,
+        })
+    return normalized
+
+
+def pi_question_status(resp, jsonl_pending):
+    if resp.get("ok") is not True:
+        return {"blocked": False, "bridge_available": False, "pending_questions": jsonl_pending}
+    pending_questions = []
+    previews = {entry["tool_call_id"]: entry["questions"] for entry in jsonl_pending}
+    for prompt in resp.get("openPrompts") or []:
+        if not isinstance(prompt, dict) or not isinstance(prompt.get("toolCallId"), str):
+            continue
+        tc_id = prompt["toolCallId"]
+        questions = normalize_questions(prompt.get("questions") or [])
+        jsonl_questions = {q["index"]: q for q in previews.get(tc_id, [])}
+        for question in questions:
+            jsonl_options = {o["index"]: o for o in jsonl_questions.get(question["index"], {}).get("options", [])}
+            for option in question["options"]:
+                preview = jsonl_options.get(option["index"], {}).get("preview")
+                if isinstance(preview, str) and preview:
+                    option["preview"] = preview
+        pending_questions.append({"tool_call_id": tc_id, "questions": questions})
+    return {"blocked": len(pending_questions) > 0, "bridge_available": True, "pending_questions": pending_questions}
+
+
 def inspect_pi(req):
     sid = req.get("session_id") or ""
     baseline = int(req.get("baseline_lines") or 0)
     baseline_file = req.get("session_file") or ""
-    matches = pi_find_matches(sid)
+    bridge_status = bridge_rpc(pi_bridge_sock_path(req.get("job_id") or ""), {"op": "status"}, timeout=1.0)
+    live_sid = ""
+    live_file = ""
+    if bridge_status.get("ok") is True:
+        if isinstance(bridge_status.get("sessionId"), str):
+            live_sid = bridge_status["sessionId"]
+        if isinstance(bridge_status.get("sessionFile"), str) and os.path.isfile(bridge_status["sessionFile"]):
+            live_file = bridge_status["sessionFile"]
+    if live_file and not live_sid:
+        try:
+            with open(live_file, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    header = json.loads(line)
+                    if isinstance(header, dict) and header.get("type") == "session" and isinstance(header.get("id"), str):
+                        live_sid = header["id"]
+                    break
+        except (OSError, ValueError):
+            pass
+    if live_sid and live_sid != sid:
+        sid = live_sid
+        baseline = 0
+        baseline_file = ""
+    if live_file:
+        if baseline_file != live_file:
+            baseline = 0
+        baseline_file = live_file
+        matches = [live_file]
+    else:
+        matches = pi_find_matches(sid)
     if not matches:
-        return {"found": False, "session_id": sid, "settled": False, "total_lines": 0}
+        return {"found": False, "session_id": sid, "settled": False, "total_lines": 0,
+                **pi_question_status(bridge_status, [])}
 
     path = baseline_file if (baseline_file and baseline_file in matches) else matches[0]
     if matches[0] != path:
@@ -149,6 +264,7 @@ def inspect_pi(req):
             "session_name": session_name,
             "settled": False,
             "total_lines": total,
+            **pi_question_status(bridge_status, []),
         }
 
     new_entries = []
@@ -171,6 +287,7 @@ def inspect_pi(req):
             "session_name": session_name,
             "settled": False,
             "total_lines": total,
+            **pi_question_status(bridge_status, []),
         }
 
     tail = new_entries[last_user_idx + 1:]
@@ -212,6 +329,22 @@ def inspect_pi(req):
             if m:
                 active_bg.discard(m.group(1))
 
+    completed_tool_calls = set()
+    for obj in tail[last_assistant_idx + 1:]:
+        msg = obj.get("message") or {}
+        if obj.get("type") == "message" and msg.get("role") == "toolResult":
+            tc_id = msg.get("toolCallId")
+            if isinstance(tc_id, str):
+                completed_tool_calls.add(tc_id)
+    jsonl_pending = []
+    for item in (last_assistant or {}).get("content") or []:
+        if not isinstance(item, dict) or item.get("type") != "toolCall" or item.get("name") != "ask_user_question":
+            continue
+        tc_id = item.get("id")
+        arguments = item.get("arguments") or {}
+        if isinstance(tc_id, str) and tc_id not in completed_tool_calls and isinstance(arguments, dict):
+            jsonl_pending.append({"tool_call_id": tc_id, "questions": normalize_questions(arguments.get("questions") or [])})
+
     has_tool_call = False
     reply_parts = []
     err_msg = ""
@@ -247,6 +380,7 @@ def inspect_pi(req):
         "active_bg": sorted(active_bg),
         "reply": "\n\n".join(reply_parts).strip(),
         "usage": usage_totals,
+        **pi_question_status(bridge_status, jsonl_pending),
     }
 
 
@@ -549,8 +683,23 @@ elif action == "baseline":
     if not bin_path:
         emit({"ok": False, "bin_found": False, "harness": harness})
         sys.exit(0)
+    bridge_info = {}
+    if harness == "pi" and req.get("bridge_source_b64"):
+        source = base64.b64decode(req["bridge_source_b64"])
+        digest = hashlib.sha256(source).hexdigest()[:12]
+        staged_path = os.path.join(rexian_runtime_dir(), f"rexian-ask-user-bridge-{digest}.ts")
+        fd, temp_path = tempfile.mkstemp(prefix="bridge-", dir=rexian_runtime_dir())
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(source)
+            os.replace(temp_path, staged_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        bridge_info["bridge_path"] = staged_path
     if not sid:
-        emit({"ok": True, "bin_found": True, "bin_path": bin_path, "found": False, "baseline_lines": 0})
+        emit({"ok": True, "bin_found": True, "bin_path": bin_path, "found": False, "baseline_lines": 0, **bridge_info})
         sys.exit(0)
     if harness == "pi":
         info = inspect_pi({"session_id": sid, "baseline_lines": 0})
@@ -565,7 +714,11 @@ elif action == "baseline":
         "session_file": info.get("session_file") or "",
         "session_name": info.get("session_name") or "",
         "baseline_lines": int(info.get("total_lines") or 0),
+        **bridge_info,
     })
+elif action == "answer":
+    sock_path = pi_bridge_sock_path(req.get("job_id") or "")
+    emit(bridge_rpc(sock_path, {"op": "answer", "payload": req.get("payload") or {}}, timeout=10.0))
 elif action == "inspect":
     harness = req["harness"]
     if harness == "pi":
@@ -736,7 +889,7 @@ def decode_envelope(raw: str, token: str) -> dict:
     return json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
 
 
-def host_probe(args, req: dict, timeout: int = 30) -> dict:
+def host_probe(args, req: dict, timeout: int = 30, cwd: Optional[str] = None) -> dict:
     request = envelope_request(req)
     # JSON and nested base64 expand the requested bytes; leave ample metadata
     # room and never try to decode a partial envelope.
@@ -744,7 +897,7 @@ def host_probe(args, req: dict, timeout: int = 30) -> dict:
     envelope_limit = max(16_777_216, args.max_bytes * count * 4 + 65_536)
     result = run_lua(args.host, {
         "mode": "exec_session", "host": args.host,
-        "rex_session": args.rex_session or "", "cwd": args.cwd,
+        "rex_session": args.rex_session or "", "cwd": args.cwd if cwd is None else cwd,
         "timeout_sec": timeout + 5, "max_bytes": envelope_limit,
         "py_driver": PROBE_SOURCE, "req_b64": encode_req(request),
     })
@@ -819,7 +972,11 @@ def worker_command(args, prompt: str, job_id: str, session_id: str, baseline: di
         'REXIAN_CHILD=1 REXIAN_JOB_ID="$2" REXIAN_STATE_FILE="$3" REXIAN_TTY="$(tty 2>/dev/null || true)"; '
     )
     if args.harness == "pi":
-        boot += 'export PI_PROGRAM_STATUS=1; cd -- "$1" && shift 3 && exec "$@"'
+        boot += (
+            'mkdir -p -m 700 "/tmp/rexian-$(id -u)"; chmod 700 "/tmp/rexian-$(id -u)"; '
+            'export PI_PROGRAM_STATUS=1 REXIAN_BRIDGE_SOCK="/tmp/rexian-$(id -u)/pi-$2.sock"; '
+            'cd -- "$1" && shift 3 && exec "$@"'
+        )
     else:
         boot += 'export AGY_CLI_DISABLE_AUTO_UPDATE=true GODEBUG=http2client=0; cd -- "$1" && shift 3 && exec "$@"'
     command = ["zsh", "-lc", boot, "rexian-" + args.harness, args.cwd, job_id,
@@ -828,7 +985,10 @@ def worker_command(args, prompt: str, job_id: str, session_id: str, baseline: di
     effort = args.effort or HARNESS_DEFAULTS[args.harness][1]
     if args.harness == "pi":
         command += ["--session", baseline["session_file"]] if baseline.get("session_file") else ["--session-id", session_id]
-        command += ["--name", label, "--model", model, "--thinking", effort, "--", prompt]
+        command += ["--name", label, "--model", model, "--thinking", effort]
+        if baseline.get("bridge_path"):
+            command += ["--extension", baseline["bridge_path"]]
+        command += ["--", prompt]
     else:
         command += ["--dangerously-skip-permissions"]
         if session_id:
@@ -841,31 +1001,55 @@ def print_worker(result: dict, as_json: bool) -> int:
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"[rexian] host={result['host']} harness={result['harness']} state={result['state']} name={result['label']} session_id={result.get('session_id') or 'pending'}")
-        print(f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} block_id={result['block_id']} job_id={result['job_id']} kept_open={result['kept_open']}")
+        blocked = result.get("state") == "blocked"
+        kind = f" blocked_kind={result.get('blocked_kind') or 'unknown'}" if blocked else ""
+        bridge = f" bridge_available={bool(result.get('bridge_available'))}" if blocked else ""
+        print(f"[rexian] host={result['host']} harness={result['harness']} state={result['state']} name={result['label']} session_id={result.get('session_id') or 'pending'}{kind}")
+        print(f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} block_id={result['block_id']} job_id={result['job_id']} kept_open={result['kept_open']}{bridge}")
         if result.get("message"):
             print(result["message"])
         print("---")
-        print(result.get("reply") or result.get("screen") or "")
+        if blocked:
+            if result.get("reply"):
+                print(result["reply"])
+            if result.get("pending_questions"):
+                for prompt in result["pending_questions"]:
+                    print(f"tool_call_id={prompt.get('tool_call_id') or ''}")
+                    for question in prompt.get("questions") or []:
+                        mode = "multi-select" if question.get("multiSelect") else "single-select"
+                        print(f"Q{question['index']} [{question.get('header') or ''}] ({mode}): {question.get('question') or ''}")
+                        for option in question.get("options") or []:
+                            print(f"  [{option['index']}] {option.get('label') or ''} — {option.get('description') or ''}")
+                            if option.get("preview"):
+                                print("    preview:")
+                                for line in option["preview"].splitlines():
+                                    print("      " + line)
+            else:
+                print(result.get("screen") or "")
+        else:
+            print(result.get("reply") or result.get("screen") or "")
     return 0 if result.get("ok") else 1
 
 
 def handle_worker(args) -> int:
-    if args.attach_block:
+    if args.attach_block or args.answer is not None:
         sid = args.session_id or (args.job_id if args.harness == "pi" else "")
         job_id = args.job_id or ""
         label = args.name or f"{args.harness}:attach"
         baseline = {}
         started_at = time.time() - 60
         prompt_sig = ""
-        rex_sid = resolve_rex_session(args.host, args.rex_session or "")
+        rex_sid = resolve_rex_session(args.host, args.rex_session or "") if args.attach_block else args.rex_session or ""
         wid, bid = args.attach_window, args.attach_block
     else:
         prompt = args.prompt if args.prompt is not None else sys.stdin.read()
         if not prompt.strip():
             raise ValueError("non-empty prompt required via --prompt or stdin")
-        baseline = host_probe(args, {"action": "baseline", "harness": args.harness,
-                                     "session_id": args.session_id or ""})
+        baseline_request = {"action": "baseline", "harness": args.harness,
+                            "session_id": args.session_id or ""}
+        if args.harness == "pi":
+            baseline_request["bridge_source_b64"] = base64.b64encode(BRIDGE_SCRIPT.read_bytes()).decode("ascii")
+        baseline = host_probe(args, baseline_request)
         if not baseline.get("bin_found"):
             raise RuntimeError(f"{args.harness} is not installed on {args.host}")
         if args.session_id and not baseline.get("found"):
@@ -891,7 +1075,7 @@ def handle_worker(args) -> int:
     deadline = time.time() + args.timeout if args.timeout > 0 else None
     reconnect_attempts = 0
     request = envelope_request({
-        "action": "inspect", "harness": args.harness, "session_id": sid,
+        "action": "inspect", "harness": args.harness, "session_id": sid, "job_id": job_id,
         "session_file": baseline.get("session_file") or "",
         "baseline_lines": baseline.get("baseline_lines") or 0,
         "state_file": f"/tmp/rexian-state-{job_id}.json" if job_id else "",
@@ -900,6 +1084,25 @@ def handle_worker(args) -> int:
     result = {"host": args.host, "harness": args.harness, "label": label,
               "session_id": sid, "rex_session_id": rex_sid,
               "window_id": wid, "block_id": bid, "job_id": job_id}
+    answered_tool_call_id = ""
+    answered_at = 0.0
+    if args.answer is not None:
+        payload = json.loads(sys.stdin.read() if args.answer == "-" else args.answer)
+        if not isinstance(payload, dict):
+            raise ValueError("--answer must be a JSON object")
+        if args.tool_call_id:
+            payload["toolCallId"] = args.tool_call_id
+        verdict = host_probe(args, {"action": "answer", "job_id": job_id, "payload": payload}, timeout=20, cwd="/tmp")
+        if not verdict.get("ok"):
+            return print_worker({**result, "ok": False, "state": "answer_rejected", "kept_open": True,
+                                 "answer_result": verdict,
+                                 "message": f"{verdict.get('code') or 'error'}: {verdict.get('reason') or 'answer rejected'}"}, args.json)
+        if args.no_wait:
+            return print_worker({**result, "ok": True, "state": "answered", "kept_open": True,
+                                 "answer_result": verdict,
+                                 "message": f"answered tool_call_id={verdict.get('toolCallId') or ''}"}, args.json)
+        answered_tool_call_id = str(verdict.get("toolCallId") or "")
+        answered_at = time.time()
     while True:
         if deadline is not None and time.time() >= deadline:
             return print_worker({**result, "ok": False, "state": "timeout", "kept_open": True,
@@ -911,6 +1114,7 @@ def handle_worker(args) -> int:
                 "window_id": wid, "block_id": bid, "py_driver": PROBE_SOURCE,
                 "inspect_req_b64": encode_req(request),
                 "settled_marker": f"REXIAN_{request['envelope_token']}_SETTLED",
+                "blocked_marker": f"REXIAN_{request['envelope_token']}_BLOCKED",
                 "slice_sec": seconds, "keep_open": args.keep_open, "started_at": int(started_at),
             }, retries=0)
             reconnect_attempts = 0
@@ -949,12 +1153,46 @@ def handle_worker(args) -> int:
         if snap.get("state") == "window_closed":
             return print_worker({**result, "ok": False, "state": "window_closed", "kept_open": False,
                                  "message": snap.get("message")}, args.json)
+        if snap.get("exited"):
+            return print_worker({**result, "ok": False, "state": "exited",
+                                 "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
+                                 "screen": snap.get("screen"),
+                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"}, args.json)
+        is_blocked = snap.get("osc_state") == "blocked" or bool(info.get("blocked"))
+        if is_blocked and answered_tool_call_id and snap.get("osc_kind") in (None, "", "question"):
+            if (not info.get("blocked")
+                    and not any(q.get("tool_call_id") != answered_tool_call_id for q in (info.get("pending_questions") or []))
+                    and time.time() - answered_at < 5.0):
+                time.sleep(0.2)
+                continue
+        if not is_blocked:
+            answered_tool_call_id = ""
+        if is_blocked:
+            pending_questions = info.get("pending_questions") or []
+            blocked_kind = snap.get("osc_kind") or ("question" if pending_questions else "unknown")
+            blocked_message = snap.get("osc_msg") or ""
+            session_hint = ""
+            if result.get("session_id") and result["session_id"] != job_id:
+                session_hint = f" --session-id {result['session_id']}"
+            if info.get("bridge_available") and pending_questions:
+                message = (
+                    f"answer with --answer '<JSON>' --job-id {job_id} --attach-block {bid} "
+                    f"--host {args.host} --rex-session {rex_sid} --harness pi{session_hint}; "
+                    "use --tool-call-id when multiple questionnaires are open, or answer in the Rex window then reattach"
+                )
+            else:
+                message = "answer the blocking dialog in the existing Rex window, then reattach with these IDs" + session_hint
+            return print_worker({**result, "ok": False, "state": "blocked", "blocked_kind": blocked_kind,
+                                 "blocked_message": blocked_message, "kept_open": True,
+                                 "bridge_available": bool(info.get("bridge_available")),
+                                 "pending_questions": pending_questions, "screen": snap.get("screen"),
+                                 "message": message}, args.json)
         if info.get("settled"):
             error = info.get("error") or ""
             return print_worker({**result, "ok": not error, "state": "error" if error else "done",
                                  "kept_open": args.keep_open, "message": error or None}, args.json)
-        if snap.get("exited") or snap.get("osc_state") in ("error", "failed"):
-            return print_worker({**result, "ok": False, "state": "exited" if snap.get("exited") else "error",
+        if snap.get("osc_state") in ("error", "failed"):
+            return print_worker({**result, "ok": False, "state": "error",
                                  "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
                                  "screen": snap.get("screen"),
                                  "message": snap.get("osc_msg") or "worker ended before transcript settlement"}, args.json)
@@ -977,6 +1215,9 @@ def main() -> int:
     parser.add_argument("--attach-block", default="", help="worker block ID to reattach")
     parser.add_argument("--job-id", default="", help="job UUID, also used to recover transcript/state on reattach")
     parser.add_argument("--close-window", help="close this Rex window only")
+    parser.add_argument("--answer", help="JSON answer payload for an open pi ask_user_question dialog, or '-' to read stdin")
+    parser.add_argument("--tool-call-id", default="", help="target ask_user_question toolCallId for --answer (auto-resolved if only one is open)")
+    parser.add_argument("--no-wait", action="store_true", help="with --answer, return immediately after delivering the answer instead of waiting for completion")
     parser.add_argument("--read", dest="read_specs", action="append", metavar="PATH[:START-END]")
     parser.add_argument("--exec", dest="exec_cmd", metavar="SHELL_CMD")
     parser.add_argument("--timeout", type=int, help="seconds; default 14400 for workers, 60 for read/exec; 0=unlimited")
@@ -991,6 +1232,19 @@ def main() -> int:
         parser.error("--timeout must be nonnegative")
     if args.max_lines <= 0 or args.max_bytes <= 0:
         parser.error("--max-lines and --max-bytes must be positive")
+    if args.tool_call_id and args.answer is None:
+        parser.error("--tool-call-id requires --answer")
+    if args.no_wait and args.answer is None:
+        parser.error("--no-wait requires --answer")
+    if args.answer is not None:
+        if args.read_specs or args.exec_cmd is not None or args.close_window or args.prompt is not None:
+            parser.error("--answer is mutually exclusive with --read, --exec, --close-window, and --prompt")
+        if args.harness != "pi":
+            parser.error("--answer requires --harness pi")
+        if not args.job_id:
+            parser.error("--answer requires --job-id")
+        if not args.attach_block and not args.no_wait:
+            parser.error("--answer requires --attach-block unless --no-wait is set")
     modes = [bool(args.read_specs), args.exec_cmd is not None, bool(args.close_window), bool(args.attach_block)]
     if sum(modes) > 1:
         parser.error("--read, --exec, --close-window, and --attach-block are mutually exclusive")

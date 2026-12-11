@@ -79,6 +79,28 @@ scripts/rexian --host stepmind --rex-session SESSION_ID --close-window WINDOW_ID
 
 Use the returned IDs to reattach after a timeout. Pass `--session-id` when attaching to a resumed conversation; `--job-id` recovers a new pi session ID or agy state file. `--attach-block` can discover its current window when `--attach-window` is omitted. `--json` returns the reply, settlement state, IDs, usage, and whether the window remains open.
 
+### Blocked dialogs and Pi answers
+
+Rexian returns `state=blocked` for Pi `ask_user_question` (`blocked_kind=question`) and other OSC 7501 blocking dialogs, such as `permission`. It always keeps blocked windows open. Results include `blocked_kind`, `blocked_message`, `bridge_available`, and `pending_questions` with tool-call IDs, zero-based question and option indices, labels, descriptions, and available previews. Authentication still returns `state=auth_required`.
+
+When `bridge_available=true`, answer an open Pi questionnaire using the returned job and block IDs:
+
+```sh
+scripts/rexian --host stepmind --rex-session SESSION_ID --job-id UUID --attach-block BLOCK_ID \
+  --answer '{"answers":[{"questionIndex":0,"optionIndexes":[0]}]}'
+
+# Explicit target; read the answer JSON from stdin
+printf '%s\n' '{"answers":[{"questionIndex":0,"text":"Custom answer","notes":"Context"}],"globalNote":"Overall note"}' | \
+  scripts/rexian --host stepmind --job-id UUID --attach-block BLOCK_ID --tool-call-id TOOL_CALL_ID --answer -
+
+# Decline the questionnaire and return after delivery, without waiting for the worker
+scripts/rexian --host stepmind --job-id UUID --answer '{"cancel":true}' --no-wait
+```
+
+`--tool-call-id` is optional when exactly one questionnaire is open and required when several are open; `toolCallId` in the JSON also selects a target. Answers must cover every question with valid indices or non-blank custom text. Rejected answers leave the dialog open and return `state=answer_rejected`. By default, an accepted answer continues waiting for completion or the next blocking dialog, so `--attach-block` is required. `--no-wait` instead returns `state=answered` after delivery and does not require a block ID. `--answer` requires `--harness pi` and `--job-id` and cannot be combined with dispatch, read, execution, or close-window modes.
+
+Answering directly in the Rex window remains compatible: the first answer wins. For generic dialogs or unavailable bridges, answer in that window and reattach with the returned IDs.
+
 ## Worker boundaries
 
 A worker receives `REXIAN_CHILD=1` and must execute directly within scope. It must never invoke Rexian recursively. Return verifiable evidence, including `file:line`, commit SHA, diffs, and verification output. Feishu documents and shared memory are read-only for workers; return candidate facts to the main session. Only the main authorized agy session on `stepmind` maintains Feishu research worklogs, following the `worklog` skill. Never write experiment reports or report drafts to disk.

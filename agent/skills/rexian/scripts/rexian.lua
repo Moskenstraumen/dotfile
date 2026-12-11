@@ -146,10 +146,13 @@ local function check()
     if record.id == nil or record.id == "" then root = record; break end
   end
   local osc_state = root and root.state or nil
+  local osc_kind = root and root.kind or nil
+  local osc_updated_at = root and root.updated_at or nil
   local osc_error = osc_state == "error" or osc_state == "failed"
-  local auth_status = root and root.state == "blocked" and root.kind == "auth"
+  local osc_blocked = (not exited) and osc_state == "blocked"
+  local auth_status = osc_blocked and osc_kind == "auth"
   local screen = ""
-  if exited or osc_error or auth_status or os.time() - worker_started >= 8 then
+  if exited or osc_error or osc_blocked or os.time() - worker_started >= 8 then
     screen = read_screen(bid)
   end
   local needs_auth = auth_status or auth_needed(screen)
@@ -159,15 +162,20 @@ local function check()
     error("transcript probe failed: " .. probe.raw, 0)
   end
   local settled = probe.raw:find(assert(args.settled_marker), 1, true) ~= nil
+  local bridge_blocked = (not exited) and args.blocked_marker ~= nil
+    and args.blocked_marker ~= "" and probe.raw:find(args.blocked_marker, 1, true) ~= nil
+  if bridge_blocked and screen == "" then screen = read_screen(bid) end
+  local is_blocked = osc_blocked or bridge_blocked
   local snap = {
     host = host, rex_session_id = sid, window_id = wid, block_id = bid,
     probe_raw = probe.raw, exited = exited,
     exit_code = exited and process.last_exit.exit_code or nil,
     osc_state = osc_state, osc_msg = root and root.msg or nil,
+    osc_kind = osc_kind, osc_updated_at = osc_updated_at, blocked = is_blocked,
     screen = screen, auth_needed = needs_auth,
   }
-  if settled or exited or needs_auth or osc_error then
-    snap.kept_open = args.keep_open == true or needs_auth
+  if settled or exited or needs_auth or is_blocked or osc_error then
+    snap.kept_open = args.keep_open == true or needs_auth or is_blocked
     if not snap.kept_open then
       close_window(wid)
       snap.closed = true

@@ -47,6 +47,7 @@ MANIFEST_PI=(
 	"agent/skills/rexian/SKILL.md|$HOME/.pi/agent/skills/rexian/SKILL.md"
 	"agent/skills/rexian/scripts/rexian|$HOME/.pi/agent/skills/rexian/scripts/rexian"
 	"agent/skills/rexian/scripts/rexian.lua|$HOME/.pi/agent/skills/rexian/scripts/rexian.lua"
+	"agent/skills/rexian/scripts/rexian-ask-user-bridge.ts|$HOME/.pi/agent/skills/rexian/scripts/rexian-ask-user-bridge.ts"
 	"agent/skills/worklog/scripts/plot_dynamics.py|$HOME/.pi/agent/skills/worklog/scripts/plot_dynamics.py"
 	"agent/skills/worklog/scripts/lint_worklog.py|$HOME/.pi/agent/skills/worklog/scripts/lint_worklog.py"
 )
@@ -69,6 +70,7 @@ MANIFEST_GEMINI=(
 	"agent/skills/rexian/SKILL.md|$HOME/.gemini/config/skills/rexian/SKILL.md"
 	"agent/skills/rexian/scripts/rexian|$HOME/.gemini/config/skills/rexian/scripts/rexian"
 	"agent/skills/rexian/scripts/rexian.lua|$HOME/.gemini/config/skills/rexian/scripts/rexian.lua"
+	"agent/skills/rexian/scripts/rexian-ask-user-bridge.ts|$HOME/.gemini/config/skills/rexian/scripts/rexian-ask-user-bridge.ts"
 	"agent/skills/worklog/scripts/plot_dynamics.py|$HOME/.gemini/config/skills/worklog/scripts/plot_dynamics.py"
 	"agent/skills/worklog/scripts/lint_worklog.py|$HOME/.gemini/config/skills/worklog/scripts/lint_worklog.py"
 )

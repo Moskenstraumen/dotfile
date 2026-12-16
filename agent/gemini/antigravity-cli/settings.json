@@ -25,6 +25,10 @@
     "/data/projects",
     "/data/projects/steptron",
     "/mnt/cpfs/xuyucheng-fileset/projects/steptron",
-    "/Users/moskenstraumen/Documents/Work/step/projects/pa-studio"
+    "/Users/moskenstraumen/Documents/Work/step/projects/pa-studio",
+    "/data/projects/pa_routine",
+    "/data/projects/pa-studio",
+    "/mnt/cpfs/xuyucheng-fileset/projects/pa-studio",
+    "/mnt/cpfs/xuyucheng-fileset/projects/rollout-viewer"
   ]
 }

@@ -11,7 +11,7 @@
 !/pi/extensions/
 !/pi/extensions/list-models.ts
 !/pi/extensions/session-cleanup.ts
-!/pi/extensions/memory-startup.ts
+!/pi/extensions/memory.ts
 !/memory/
 !/memory/__init__.py
 !/memory/core.py

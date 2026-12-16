@@ -22,7 +22,7 @@ interface MemoryPage {
 	total: number;
 }
 
-export default function memoryStartup(pi: ExtensionAPI) {
+export default function memoryExtension(pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		try {
 			if (process.env.REXIAN_CHILD !== "1") return;

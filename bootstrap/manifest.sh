@@ -56,7 +56,7 @@ MANIFEST_PI=(
 	"agent/pi/web-search.json|$HOME/.pi/agent/web-search.json"
 	"agent/pi/extensions/list-models.ts|$HOME/.pi/agent/extensions/list-models.ts"
 	"agent/pi/extensions/session-cleanup.ts|$HOME/.pi/agent/extensions/session-cleanup.ts"
-	"agent/pi/extensions/memory-startup.ts|$HOME/.pi/agent/extensions/memory-startup.ts"
+	"agent/pi/extensions/memory.ts|$HOME/.pi/agent/extensions/memory.ts"
 	"agent/skills/memory/SKILL.md|$HOME/.pi/agent/skills/memory/SKILL.md"
 	"agent/skills/dream/SKILL.md|$HOME/.pi/agent/skills/dream/SKILL.md"
 	"agent/skills/dream/scripts/dream-gather|$HOME/.pi/agent/skills/dream/scripts/dream-gather"

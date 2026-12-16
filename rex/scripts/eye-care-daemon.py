@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import ctypes
+from datetime import datetime
 import fcntl
 from functools import lru_cache
 import json
@@ -28,6 +29,22 @@ AGENT_LABEL = "com.moskenstraumen.rex-eye-care"
 LOG = logging.getLogger("rex-eye-care")
 
 
+def next_aligned_fire(now: float, interval_sec: int = DEFAULT_CONFIG["interval_sec"]) -> float:
+    """Return the next boundary on the local hour, strictly after now."""
+    if interval_sec <= 0:
+        raise ValueError("Reminder interval must be positive")
+    while True:
+        local = datetime.fromtimestamp(now).astimezone()
+        elapsed = local.minute * 60 + local.second + local.microsecond / 1_000_000
+        hour_start = local.replace(minute=0, second=0, microsecond=0).timestamp()
+        boundary = hour_start + (math.floor(elapsed / interval_sec) + 1) * interval_sec
+        clock = datetime.fromtimestamp(boundary).astimezone()
+        if (clock.minute * 60 + clock.second) % interval_sec == 0 and clock.microsecond == 0:
+            return boundary
+        # An offset transition can move a boundary off the local wall-clock grid.
+        now = boundary
+
+
 def read_state(path: Path, now: float) -> dict:
     try:
         with path.open(encoding="utf-8") as handle:
@@ -38,7 +55,7 @@ def read_state(path: Path, now: float) -> dict:
         raise ValueError("Eye-care state must be a JSON object")
     state.setdefault("paused", False)
     state.setdefault("snooze_until", None)
-    state.setdefault("next_fire_ts", now + DEFAULT_CONFIG["interval_sec"])
+    state.setdefault("next_fire_ts", next_aligned_fire(now))
     return state
 
 
@@ -153,11 +170,8 @@ def tick_decision(
     if now < deadline:
         return updated, None
     sleep_gap = now - last_loop_ts > 15 and deadline <= now - 5
-    if updated.get("snooze_until") is not None:
-        updated["snooze_until"] = None
-        updated["next_fire_ts"] = now + interval_sec
-    else:
-        updated["next_fire_ts"] = deadline + (math.floor((now - deadline) / interval_sec) + 1) * interval_sec
+    updated["snooze_until"] = None
+    updated["next_fire_ts"] = next_aligned_fire(now, interval_sec)
     updated["updated_ts"] = now
     if updated.get("paused"):
         return updated, "paused"
@@ -211,8 +225,8 @@ def run_daemon(path: Path) -> None:
     now = time.time()
     with state_lock(path):
         state = read_state(path, now)
-        if state["next_fire_ts"] <= now:
-            state["next_fire_ts"] = now + DEFAULT_CONFIG["interval_sec"]
+        if state["snooze_until"] is None or state["next_fire_ts"] <= now:
+            state["next_fire_ts"] = next_aligned_fire(now)
             state["snooze_until"] = None
         state["updated_ts"] = now
         write_state(path, state)
@@ -257,7 +271,7 @@ def change_state(path: Path, command: str, minutes: int | None = None) -> dict:
             if command == "resume":
                 state["paused"] = False
             state["snooze_until"] = None
-            state["next_fire_ts"] = now + DEFAULT_CONFIG["interval_sec"]
+            state["next_fire_ts"] = next_aligned_fire(now)
         elif command == "snooze":
             seconds = DEFAULT_CONFIG["snooze_sec"] if minutes is None else minutes * 60
             if seconds <= 0:
@@ -274,6 +288,7 @@ def status(path: Path) -> dict:
     now = time.time()
     state = read_state(path, now)
     state["remaining_sec"] = max(0, math.ceil(state["next_fire_ts"] - now))
+    state["next_fire_clock"] = datetime.fromtimestamp(state["next_fire_ts"]).astimezone().strftime("%H:%M")
     state["state"] = "paused" if state["paused"] else "snoozed" if state["snooze_until"] is not None else "running"
     return state
 
@@ -299,6 +314,10 @@ def install_agent(output: Path, load: bool) -> None:
     print(f"Wrote {output}")
     if load:
         (home / "Library/Logs").mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{AGENT_LABEL}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
         subprocess.run(
             ["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(output)], check=True,
         )
@@ -330,7 +349,8 @@ def main() -> int:
         if args.json:
             print(json.dumps(current, ensure_ascii=False))
         else:
-            print(f"{current['state']}: {math.ceil(current['remaining_sec'] / 60)} minutes remaining")
+            print(f"{current['state']}: next {current['next_fire_clock']}, "
+                  f"{math.ceil(current['remaining_sec'] / 60)} minutes remaining")
     elif args.command in ("pause", "resume", "snooze", "reset"):
         change_state(path, args.command, getattr(args, "minutes", None))
         print(json.dumps(status(path), ensure_ascii=False))

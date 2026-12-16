@@ -160,12 +160,11 @@ local function close_popups(win)
 	end
 end
 
-local function popup(ctx, args)
+local function popup(ctx)
 	local win = windows.active_window(ctx)
 	close_popups(win)
-	local duration = args.duration or 20
-	if duration < 1 then error("duration must be positive", 0) end
-	local focus = args.focus == true
+	local duration = 20
+	local focus = false
 	local snooze_flag = ""
 	if ctx.server == nil then
 		snooze_flag = "--snooze-cmd=" .. os.getenv("HOME") .. "/.config/rex/scripts/eye-care-daemon.py"
@@ -202,20 +201,21 @@ end
 local function panel(ctx)
 	local status = checked(rex.json.decode(daemon_command("status", "--json")))
 	local minutes = math.ceil((status.remaining_sec or 0) / 60)
+	local clock = status.next_fire_clock
 	local state
 	if status.paused then
 		state = "已暂停"
 	elseif status.snooze_until ~= nil then
-		state = "推迟中（剩余 " .. minutes .. " 分钟）"
+		state = "推迟中（下次 " .. clock .. "，剩余 " .. minutes .. " 分钟）"
 	else
-		state = "运行中（剩余 " .. minutes .. " 分钟）"
+		state = "运行中（下次 " .. clock .. "，剩余 " .. minutes .. " 分钟）"
 	end
 	local choice, why, detail = rex.ui.pick{
 		title = "Eye Care · " .. state,
 		items = {
 			{ id = "popup", title = "立即弹出护眼提醒 (20 秒)" },
 			{ id = "snooze", title = "推迟 5 分钟" },
-			{ id = "reset", title = "重新开始 20 分钟计时" },
+			{ id = "reset", title = "恢复整点节拍 (:00/:20/:40)" },
 			{ id = "toggle_pause", title = status.paused and "恢复提醒" or "暂停提醒" },
 		},
 	}
@@ -224,7 +224,7 @@ local function panel(ctx)
 		return
 	end
 	if choice == "popup" then
-		return popup(ctx, {})
+		return popup(ctx)
 	elseif choice == "snooze" then
 		snooze(ctx, {})
 	elseif choice == "reset" then
@@ -238,7 +238,7 @@ end
 function M.register()
 	rex.action{
 		name = "eye_care_popup", title = "Eye Care: Show Popup", category = "Widgets",
-		args = { duration = "integer?", focus = "boolean?" }, run = popup,
+		run = popup,
 	}
 	rex.action{
 		name = "eye_care_panel", title = "Eye Care: Control Panel", category = "Widgets",

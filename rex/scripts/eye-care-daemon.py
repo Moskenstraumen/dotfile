@@ -22,7 +22,6 @@ import time
 DEFAULT_CONFIG = {
     "interval_sec": 1200,
     "snooze_sec": 300,
-    "idle_threshold_sec": 180,
 }
 STATE_FILE = Path.home() / "Library/Caches/rex-eye-care/state.json"
 AGENT_LABEL = "com.moskenstraumen.rex-eye-care"
@@ -100,8 +99,6 @@ def macos_frameworks():
     cg.CGMainDisplayID.restype = ctypes.c_uint32
     cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
     cg.CGDisplayIsAsleep.restype = ctypes.c_bool
-    cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
-    cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
     cf.CFPropertyListCreateData.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long,
         ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p),
@@ -137,7 +134,7 @@ def session_dictionary(cg, cf) -> dict:
         cf.CFRelease(session)
 
 
-def detect_away_reason(idle_threshold_sec: int) -> str | None:
+def detect_away_reason() -> str | None:
     if sys.platform != "darwin":
         return None
     cg, cf = macos_frameworks()
@@ -148,9 +145,6 @@ def detect_away_reason(idle_threshold_sec: int) -> str | None:
         return "not_on_console"
     if cg.CGDisplayIsAsleep(cg.CGMainDisplayID()):
         return "display_asleep"
-    idle = cg.CGEventSourceSecondsSinceLastEventType(0, 0xFFFFFFFF)
-    if idle >= idle_threshold_sec:
-        return f"idle_{int(idle)}s"
     screensaver = subprocess.run(
         ["/usr/bin/pgrep", "-x", "ScreenSaverEngine"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
@@ -248,7 +242,7 @@ def run_daemon(path: Path) -> None:
         last_loop_ts = now
         if decision == "trigger":
             try:
-                away = detect_away_reason(DEFAULT_CONFIG["idle_threshold_sec"])
+                away = detect_away_reason()
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 LOG.warning("Away detection failed: %s", exc)
                 away = "away_detection_failed"

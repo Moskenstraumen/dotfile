@@ -9,32 +9,12 @@ import argparse
 import math
 import os
 import select
-import shutil
 import signal
 import subprocess
 import sys
 import termios
 import time
 import tty
-import unicodedata
-
-
-def display_width(text):
-    return sum(0 if unicodedata.combining(ch) else
-               2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-               for ch in text)
-
-
-def fit_line(text, limit):
-    result = []
-    used = 0
-    for ch in text:
-        width = display_width(ch)
-        if used + width > limit:
-            break
-        result.append(ch)
-        used += width
-    return "".join(result)
 
 
 def main():
@@ -46,6 +26,7 @@ def main():
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     resized = True
+    last_size = None
 
     def on_resize(signum, frame):
         nonlocal resized
@@ -55,34 +36,34 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
 
     def render(remaining, completed=False):
-        nonlocal resized
-        cols, rows = shutil.get_terminal_size(fallback=(44, 8))
+        nonlocal resized, last_size
+        try:
+            cols, rows = os.get_terminal_size(fd)
+        except OSError:
+            cols, rows = 40, 6
         cols, rows = max(1, cols), max(1, rows)
+        bar_width = max(0, min(max(12, min(32, cols - 6)), cols - 2))
         seconds = max(0, math.ceil(remaining))
-        bar_size = max(10, min(28, cols - 12))
+        counter = "0s" if completed else f"{seconds}s"
+        counter = counter[-bar_width:] if bar_width else ""
+        label = "Done" if completed else "Rest your eyes"
+        if not completed and bar_width < len(label) + len(counter) + 1:
+            label = "Eye break"
+        label = label[:max(0, bar_width - len(counter))]
+        header = label.ljust(bar_width - len(counter)) + counter
         progress = min(1.0, max(0.0, 1.0 - remaining / duration))
-        units = min(bar_size * 8, int(progress * bar_size * 8))
-        full, fraction = divmod(units, 8)
-        partial = "▏▎▍▌▋▊▉"[fraction - 1] if fraction else ""
-        bar = "█" * full + partial + "░" * (bar_size - full - bool(fraction))
-        lines = [
-            ("护眼提醒 · 20-20-20", "1;36"),
-            ("休息完成 ✓" if completed else f"远眺放松 · 剩余 {seconds}s", ""),
-            (f"{bar}  {seconds}s", "36"),
-        ]
-        if rows >= 5:
-            hint = "[s] 推迟5m  [q/Esc] 关闭" if args.snooze_cmd else "[q/Esc] 提前关闭"
-            lines.append((hint, "2"))
-        lines = lines[:rows]
-        top = max(1, (rows - len(lines)) // 2 + 1)
-        output = ["\033[H\033[2J"] if resized else []
+        filled = min(bar_width, round(progress * bar_width))
+        bar = ("\033[1;36m" + "━" * filled + "\033[0m\033[2m"
+               + "─" * (bar_width - filled) + "\033[0m")
+        top = max(1, (rows - 2) // 2 + 1)
+        left = max(0, (cols - bar_width) // 2)
+        size = (cols, rows)
+        output = ["\033[H\033[2J"] if resized or size != last_size else []
         resized = False
-        for index, (text, style) in enumerate(lines):
-            # Leave the final column unused so terminals never enter autowrap.
-            text = fit_line(text, max(0, cols - 1))
-            left = max(0, (cols - display_width(text)) // 2)
-            output.append(f"\033[{top + index};1H\033[2K" + " " * left)
-            output.append(f"\033[{style}m" + text + "\033[0m")
+        last_size = size
+        output.append(f"\033[{top};1H\033[2K" + " " * left + "\033[0m" + header)
+        if top + 1 <= rows:
+            output.append(f"\033[{top + 1};1H\033[2K" + " " * left + bar)
         sys.stdout.write("".join(output))
         sys.stdout.flush()
 
@@ -101,9 +82,9 @@ def main():
             if remaining == 0 and completed_at is None:
                 completed_at = now
             render(remaining, completed_at is not None)
-            if completed_at is not None and now - completed_at >= 0.7:
+            if completed_at is not None and now - completed_at >= 0.6:
                 return 0
-            wait = min(0.2, max(0.0, (completed_at + 0.7 if completed_at is not None else deadline) - now))
+            wait = min(0.2, max(0.0, (completed_at + 0.6 if completed_at is not None else deadline) - now))
             readable, _, _ = select.select([fd], [], [], wait)
             if readable:
                 keys = os.read(fd, 64)
@@ -170,7 +151,7 @@ local function popup(ctx)
 		snooze_flag = "--snooze-cmd=" .. os.getenv("HOME") .. "/.config/rex/scripts/eye-care-daemon.py"
 	end
 	return checked(rex.session.new_layer{
-		bounds = { 0.36, 0.025, 0.28, 0.16 },
+		bounds = { 0.315, 0.025, 0.24, 0.13 },
 		focus = focus,
 		window_id = win.window_id,
 		layout = { block = {
@@ -204,19 +185,19 @@ local function panel(ctx)
 	local clock = status.next_fire_clock
 	local state
 	if status.paused then
-		state = "已暂停"
+		state = "Paused"
 	elseif status.snooze_until ~= nil then
-		state = "推迟中（下次 " .. clock .. "，剩余 " .. minutes .. " 分钟）"
+		state = "Snoozed (next " .. clock .. ", " .. minutes .. "m left)"
 	else
-		state = "运行中（下次 " .. clock .. "，剩余 " .. minutes .. " 分钟）"
+		state = "Running (next " .. clock .. ", " .. minutes .. "m left)"
 	end
 	local choice, why, detail = rex.ui.pick{
 		title = "Eye Care · " .. state,
 		items = {
-			{ id = "popup", title = "立即弹出护眼提醒 (20 秒)" },
-			{ id = "snooze", title = "推迟 5 分钟" },
-			{ id = "reset", title = "恢复整点节拍 (:00/:20/:40)" },
-			{ id = "toggle_pause", title = status.paused and "恢复提醒" or "暂停提醒" },
+			{ id = "popup", title = "Show Popup Now (20s)" },
+			{ id = "snooze", title = "Snooze 5 Minutes" },
+			{ id = "reset", title = "Reset to :00 / :20 / :40" },
+			{ id = "toggle_pause", title = status.paused and "Resume Reminders" or "Pause Reminders" },
 		},
 	}
 	if choice == nil then

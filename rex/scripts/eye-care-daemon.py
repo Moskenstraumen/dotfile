@@ -205,8 +205,7 @@ def trigger_reminder(force_rex: bool = False) -> str:
         LOG.warning("Rex popup unavailable: %s", exc)
     try:
         notification = osascript(
-            'display notification "已连续用眼 20 分钟，请远眺 20 英尺外 20 秒放松眼睛。" '
-            'with title "护眼提醒 · 20-20-20"'
+            'display notification "Look away for 20 seconds." with title "Eye Break"'
         )
         if notification.returncode != 0:
             LOG.error("Notification failed: %s", notification.stderr.strip())

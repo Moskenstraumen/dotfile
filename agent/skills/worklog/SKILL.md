@@ -2,13 +2,13 @@
 name: worklog
 description: >-
   Read, create, lint, and update Feishu research worklog documents (Algo, Data,
-  Eval, Infra) under Research wiki, maintain INDEX.md, and plot Training
+  Eval, Infra) under Research wiki, maintain worklog-index.md, and plot Training
   dynamics curves aligned with TensorBoard pinned metrics.
 ---
 
 # worklog
 
-本 Skill 是飞书研究记录的唯一规范、模版与工具源；目录与任务文档链接缓存维护在 `stepmind` 的 `~/.gemini/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。
+本 Skill 是飞书研究记录的唯一规范、模版与工具源；目录与任务文档链接缓存维护在 `stepmind` 的 `~/.agent/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。
 
 ## 1. 执行顺序（写入前必走）
 
@@ -17,8 +17,8 @@ description: >-
    - 全部飞书读写显式传 `--as bot`；权限失败时立即停止并如实报告，禁止静默回退到 `--as user`。
    - 禁止把实验报告或草稿写入本地或远端磁盘（CLI 瞬时临时 PNG 与载荷须在当次操作完成后立即删除；正常训练日志、数据与 checkpoint 不受此限）。
 2. **定位目标文档**
-   - 查阅 `stepmind` 的 `~/.gemini/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。每个 task setting 仅维护一篇长期文档（跨分区、跨队列、跨日期复用，相关记录用链接关联），标题直接用 task setting 名称，不带日期、方法或 run ID。
-   - 仅在枚举确认目标 task setting 不存在时新建文档，并同步回填 `~/.gemini/memory/worklog-index.md`。
+   - 查阅 `stepmind` 的 `~/.agent/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。每个 task setting 仅维护一篇长期文档（跨分区、跨队列、跨日期复用，相关记录用链接关联），标题直接用 task setting 名称，不带日期、方法或 run ID。
+   - 仅在枚举确认目标 task setting 不存在时新建文档，并同步回填 `~/.agent/memory/worklog-index.md`。
 3. **涉及训练时先出图**
    - 本次包含训练且存在 TensorBoard 事件目录时，先在 `ali` 运行 [scripts/plot_dynamics.py](./scripts/plot_dynamics.py) 生成对齐 TensorBoard 置顶指标的 PNG 与标量摘要（见第 4 节）。
 4. **局部读取目标文档**
@@ -161,26 +161,36 @@ ckpt_dir: /mnt/cpfs/...
   - `offpolicy.png`：`offpolicy/full_vocab_turn_logratio_mean`、`offpolicy/sampling_logprob_diff`、`offpolicy/tis_keep/all`
   - `system.png`：`system/fullyasync/pre_train_q`、`system/fullyasync/reject_rate`
 
-### 标准执行步骤（`ali` 出图 -> `mac` 插图 -> 立即清理）
+### 标准执行步骤（ali 出图，stepmind 唯一写入，立即清理）
 
-1. **在 `ali` 生成 PNG、标量摘要与置顶 `tb_link`**（`ali` 系统 `python3` 已含 `matplotlib` 与 `tensorboard`；支持传相对 `<exp_name>/<run_name>` 或绝对路径，也支持 `--layout grid` 输出单张总览图、`--smooth 0.6` 叠加 EMA、`--extra group=tag1,tag2` 追加标量）：
+全部操作由 stepmind 的主 agy 会话协调。仅在 ali 生成曲线；使用 rexian 同步执行确定性命令，将 PNG 传到 stepmind 的瞬时 /tmp/wl_figs。禁止由 mac 或 worker 插图，禁止并发飞书写入者。Research worklog 的读取、写入与核验始终显式使用 --as bot；权限失败立即停止，不回退身份。
+
+1. **从 stepmind 通过 rexian 在 ali 生成 PNG、标量摘要与置顶 tb_link**。ali 的系统 python3 已含 matplotlib 与 tensorboard；支持相对 run 目录、--layout grid、--smooth 0.6 与 --extra group=tag1,tag2：
    ```bash
-   # 在 ali 上直接执行（也可从 mac 通过 ssh ali 执行）
-   cd /mnt/cpfs/cache/xuyucheng/runs/tensorboard && \
-   python3 <worklog-skill-dir>/scripts/plot_dynamics.py \
-     /tmp/wl_figs \
-     runA=exp/run_a \
-     runB=exp/run_b \
-     --preset auto --summary --tb-url
+   REXIAN=~/.gemini/config/skills/rexian/scripts/rexian
+   "$REXIAN" --host ali --cwd /mnt/cpfs/cache/xuyucheng/runs/tensorboard --exec \
+     'python3 ~/.gemini/config/skills/worklog/scripts/plot_dynamics.py /tmp/wl_figs runA=exp/run_a runB=exp/run_b --preset auto --summary --tb-url'
    ```
-2. **拉回 `mac` 瞬时目录并插入目标章节**（`docs +media-insert` 仅接受底层 `obj_token`、不支持 `/wiki/...` URL，且固定插在文末，随后用 `block_move_after` 移入 `Training dynamics` 节；`--file` 仅接受相对 CWD 的 `./...` 路径；插完立即删除 `mac` 与 `ali` 上的 `/tmp/wl_figs`）：
+2. **将 PNG 传到 stepmind，并由 stepmind 插图后立即清理两端临时目录**。rexian --raw 返回确定性命令输出；用 base64 包装 tar 避免终端传输二进制。只传本次生成的 PNG；传输或插图失败也须立即清理两端目录，不自动重试：
    ```bash
+   set -euo pipefail
+   cleanup_figs() {
+     rm -rf /tmp/wl_figs
+     "$REXIAN" --host ali --cwd /tmp --exec 'rm -rf /tmp/wl_figs'
+   }
+   trap cleanup_figs EXIT
    mkdir -p /tmp/wl_figs
-   ssh ali 'tar -C /tmp/wl_figs -czf - . && rm -rf /tmp/wl_figs' | tar -xzf - -C /tmp/wl_figs
+   "$REXIAN" --host ali --cwd /tmp/wl_figs --max-bytes 16777216 --raw --exec \
+     'set -e; set -o pipefail; tar -czf - -- *.png | base64 -w0' \
+     | base64 --decode | tar -xzf - -C /tmp/wl_figs
    OBJ_TOKEN="$(lark-cli wiki +node-get --node-token "<wiki_token>" --as bot --format json | jq -r '.data.obj_token')"
-   # 逐图插入文末（禁止传 --caption，不给图片写 description），收集返回的 block_id 后用 block_move_after 移至 Training dynamics 段落之后
    (cd /tmp/wl_figs && lark-cli docs +media-insert --as bot --doc "$OBJ_TOKEN" --file ./reward.png)
    lark-cli docs +update --as bot --doc "<wiki_url>" --command block_move_after --block-id "<anchor_block_id>" --src-block-ids "<blk1,blk2,...>"
-   rm -rf /tmp/wl_figs
+   cleanup_figs
+   trap - EXIT
+   lark-cli docs +fetch --as bot --doc "<wiki_url>" --scope section --start-block-id "<anchor_block_id>"
    ```
-3. **正文说明（不写图片 description）**：不给图片添加 caption 或 description；在正文段落说明图例与表格第 1 列（真实 `exp_name` 或 `run_name`）的对应关系、横轴口径（尤其 `critic.png` 为 `critic step`）及曲线趋势。
+   docs +media-insert 仅接受底层 obj_token，不支持 wiki URL；图片固定插在文末，再用 block_move_after 移入 Training dynamics。--file 使用相对当前目录的 ./... 路径。禁止传 --caption 或图片描述。逐图记录返回的 block_id；插入后立即删除 stepmind 的 PNG，并核验内容与位置。
+3. **正文说明**：不用图片 description 或 caption；在正文说明图例与真实 exp_name 或 run_name 的对应关系、横轴口径和曲线趋势。critic.png 的横轴为 critic step，不与 PPO iter 混淆。
+
+每次修改 ~/.agent/memory/worklog-index.md 后，必须在 stepmind 执行 memory-ctl sync push，同步标题与链接；索引不因仅更新已有实验条目而重复改写。

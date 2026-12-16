@@ -11,6 +11,13 @@
 !/pi/extensions/
 !/pi/extensions/list-models.ts
 !/pi/extensions/session-cleanup.ts
+!/pi/extensions/memory-startup.ts
+!/memory/
+!/memory/__init__.py
+!/memory/core.py
+!/memory/sync.py
+!/memory/cli.py
+!/memory/mcp_server.py
 !/gemini/
 !/gemini/antigravity-cli/
 !/gemini/antigravity-cli/settings.json
@@ -30,8 +37,6 @@
 !/skills/worklog/SKILL.md
 !/skills/memory/
 !/skills/memory/SKILL.md
-!/skills/memory/scripts/
-!/skills/memory/scripts/memory-sync
 !/skills/dream/
 !/skills/dream/SKILL.md
 !/skills/dream/scripts/

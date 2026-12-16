@@ -18,6 +18,9 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 - Use formal, plain technical prose. Avoid internet slang, colloquial abbreviations, figurative jargon, slash-separated lists (use conjunctions or Chinese enumeration commas instead), and excessive parentheses or bold formatting.
 - Before submitting large jobs on a new cluster or topology, offline-render the full environment, CLI flags, resource quotas, and mounts and diff them against a working reference job.
 - Do not automatically retry failed or stalled jobs. Diagnose the root cause first and let the user decide the fix.
+- Read the actual contract and implementation before changing behavior. Fail fast on violated contracts; do not add multi-layer fallbacks, speculative compatibility paths, or dead branches.
+- Feishu identity policy: Research worklog reads, writes, and verification strictly use `--as bot`, with no fallback. Non-worklog external reads may fall back from `--as bot` to `--as user` when needed. All writes strictly use `--as bot`.
+- Non-worklog Feishu technical references use plain technical prose. Do not put commit SHAs in prose, use casual bolding, or use `1.`、`2.`、`3.` numbered headings. Put a blank line before each H1.
 
 # Descriptive names
 
@@ -26,8 +29,8 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 # Delegation
 
 - Main interactive sessions run `antigravity` (`agy`) inside Rex on `stepmind`, `ali`, or `mac`. Native subagents (`invoke_subagent` and `define_subagent`) are disabled by the `block-subagent` `PreToolUse` hook.
-- In a top-level `agy` session (when `REXIAN_CHILD` is unset), act as the coordinator for planning, decisions, diff and verification review, user replies, Feishu `worklog` maintenance, and `~/.gemini/memory/` updates. Route work by side effects and scope:
-  - Handle directly in the main `agy` session: read-only local inspections (`read_file`, `git status`, `git diff`, `git log`), synchronous cross-host `rexian --read` and `rexian --exec` checks, Feishu `worklog` updates (on `stepmind`), `~/.gemini/memory/` updates, post-review fast-forward merges and worktree cleanup, and trivial single-file edits of a few lines that need no worktree or verification loop.
+- In a top-level `agy` session (when `REXIAN_CHILD` is unset), act as the coordinator for planning, decisions, diff and verification review, user replies, Feishu `worklog` maintenance, and `~/.agent/memory/` updates. Route work by side effects and scope:
+  - Handle directly in the main `agy` session: read-only local inspections (`read_file`, `git status`, `git diff`, `git log`), synchronous cross-host `rexian --read` and `rexian --exec` checks, Feishu `worklog` updates (on `stepmind`), `~/.agent/memory/` updates, post-review fast-forward merges and worktree cleanup, and trivial single-file edits of a few lines that need no worktree or verification loop.
   - Delegate via async interactive `rexian` (`~/.gemini/config/skills/rexian/scripts/rexian`, launched from `agy` via `run_command` with `WaitMsBeforeAsync: 500`): code implementation, multi-file edits or refactoring, isolated worktree Git operations, build, test, or debug loops, multi-turn codebase investigations, parallel tasks, and cross-host multi-step work — including when the target repository is on the local host (`--host local` or the current host name). Do not edit repository code directly in the main `agy` session for these tasks.
 - Interactive `rexian` workers open as normal visible Rex windows with `focus = false`. They default to `pi` with `modelproxy/gpt-6.1-sol-coding` and `high` effort across all hosts, and support `--harness agy` explicitly.
 - Inside a `rexian` worker (`REXIAN_CHILD=1`) or a standalone `pi` session, execute tools directly within scope (including code edits, worktree Git operations, and verification loops). Inside a `rexian` worker (`REXIAN_CHILD=1`), return verifiable evidence (`file:line`, commit SHA, diffs, and verification output) and never invoke `rexian` recursively.
@@ -49,11 +52,14 @@ Use a plain, restrained, peer-level tone aimed at immediate comprehension rather
 
 # Research records
 
-- Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record. Look up document links in `~/.gemini/memory/worklog-index.md`, falling back to `lark-cli wiki +node-list --as bot` on Research root `JUDDwn3a1iwiXSkp9LMcL9Ysned`.
+- Read and follow your `worklog` skill (`SKILL.md`) before reading, creating, or updating any Feishu research record. Look up document links in `~/.agent/memory/worklog-index.md`, falling back to `lark-cli wiki +node-list --as bot` on Research root `JUDDwn3a1iwiXSkp9LMcL9Ysned`.
 - Inside a `rexian` worker (`REXIAN_CHILD=1`) or any session not explicitly authorized to publish a worklog update, Feishu documents are read-only. Return findings to the main session. Run the actual `worklog` fetch, plot, lint, write, and verify sequence from the main `agy` session on `stepmind` as the single writer; never use concurrent writers.
 - Never write experiment reports or report drafts to disk on any local or remote host.
 
 # Memory
 
-- Persistent operational facts live in `~/.gemini/memory/MEMORY.md`, injected once at session start via the `SessionStart` hook and skipped automatically when `REXIAN_CHILD=1`. Longer notes live in `~/.gemini/memory/<topic>.md`, the Feishu index in `~/.gemini/memory/worklog-index.md`, and monthly closed-work notes in `~/.gemini/memory/journal/`.
-- Use `/learn` for durable rules and skills, the `memory` skill for quick fact updates, and the `dream` skill for periodic memory consolidation.
+- Both `agy` and `pi` use `~/.agent/memory/` for persistent operational facts. Cross-repository facts live in `global/`; repository-specific facts live in `projects/<repo-key>/`. Each scope has validated Markdown entries and a derived `INDEX.md`, not a manually maintained startup file. `AGENT_MEMORY_DIR` overrides the runtime root.
+- Use `memory_list` and `memory_read` to find entries and load bodies on demand. Use `memory_write` and `memory_archive` with exact revisions for authorized updates; `memory-ctl` provides the same operations and cross-host sync. `stepmind` is the single source of truth.
+- Main sessions inject global and current-project indexes at most once per branch. `REXIAN_CHILD=1` workers are read-only: startup injects only the current project index, never global memory, and MCP exposes only the read tools. Return candidate facts to the main session.
+- Research links live in `worklog-index.md`, superseded entries in `archive.md`, and closed-work milestones in `journal/YYYY-MM.md`. Load these on demand. Update Research links only under the `worklog` skill and run `memory-ctl sync push` whenever the index changes.
+- Use `/learn` for durable rules and skills, `memory` for quick fact updates, and `dream` for periodic consolidation across `agy` and `pi`. Batch dream mutations use `sync=false`, followed by `dream-gather finish` to sync and advance cutoffs.

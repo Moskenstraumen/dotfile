@@ -15,19 +15,23 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from memory import core
+
 CST = timezone(timedelta(hours=8))
 DEFAULT_HOSTS = ("stepmind", "ali", "mac")
-MEMORY_DIR = Path.home() / ".gemini/memory"
+MEMORY_DIR = Path(os.path.realpath(os.environ.get("AGENT_MEMORY_DIR") or (Path.home() / ".agent/memory")))
 STATE_PATH = MEMORY_DIR / ".dream_state.json"
-LEGACY_LAST_DREAM = MEMORY_DIR / ".last_dream"
 _SIBLING_REXIAN = Path(__file__).resolve().parents[2] / "rexian/scripts/rexian"
 REXIAN_BIN = _SIBLING_REXIAN if _SIBLING_REXIAN.is_file() else Path.home() / ".gemini/config/skills/rexian/scripts/rexian"
-_SIBLING_MEMORY_SYNC = Path(__file__).resolve().parents[2] / "memory/scripts/memory-sync"
-MEMORY_SYNC_BIN = _SIBLING_MEMORY_SYNC if _SIBLING_MEMORY_SYNC.is_file() else Path.home() / ".gemini/config/skills/memory/scripts/memory-sync"
+_SIBLING_MEMORY_CTL = Path(__file__).resolve().parents[3] / "memory/cli.py"
+MEMORY_CTL = Path.home() / ".agent/bin/memory-ctl"
+if not MEMORY_CTL.is_file():
+    MEMORY_CTL = _SIBLING_MEMORY_CTL
 
-# Remote/local extractor code executed on each host; stdlib only (Python 3.8+).
+# Remote/local extractor code executed on each host; stdlib only (Python 3.9+).
 REMOTE_EXTRACTOR_SRC = r'''
-import json, os, re, socket, sys
+import json, os, re, socket, subprocess, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -93,7 +97,7 @@ def extract_pi_text(content) -> str:
     return ""
 
 def load_child_sessions(home: Path) -> set:
-    p = home / ".gemini/memory/.child_sessions"
+    p = home / ".agent/memory/.child_sessions"
     if not p.is_file():
         return set()
     try:
@@ -151,7 +155,7 @@ def extract_agy(home: Path, cutoff: float, ignored: set, child_ids: set, include
                         first_ts = ts
                     if t == "SYSTEM_MESSAGE":
                         content = obj.get("content")
-                        if isinstance(content, str) and "Operational memory from ~/.gemini/memory/MEMORY.md" in content:
+                        if isinstance(content, str) and "<!-- agent-memory-startup:v2 -->" in content:
                             has_memory_inject = True
                     elif t == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
                         text = strip_agy_envelope(obj.get("content") if isinstance(obj.get("content"), str) else "")
@@ -210,7 +214,35 @@ def extract_agy(home: Path, cutoff: float, ignored: set, child_ids: set, include
         counts["agy_kept"] += 1
     return sessions
 
-def extract_pi(home: Path, cutoff: float, ignored: set, include_ops: bool, counts: dict, max_turns: int):
+def resolve_project_key(cwd: str):
+    if not cwd:
+        return None
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    def git(*args):
+        return subprocess.run(["git", "-C", cwd, *args], env=env, capture_output=True, text=True, timeout=2, check=False)
+    try:
+        common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common.returncode != 0:
+            return None
+        remote = git("remote", "get-url", "origin")
+        url = remote.stdout.strip() if remote.returncode == 0 else ""
+        if not url:
+            remotes = git("remote").stdout.splitlines()
+            if remotes:
+                url = git("remote", "get-url", remotes[0]).stdout.strip()
+        if url:
+            url = url.rstrip("/")
+            if url.endswith(".git"):
+                url = url[:-4]
+            name = re.split(r"[/:]", url)[-1]
+        else:
+            path = Path(common.stdout.strip())
+            name = path.parent.name if path.name == ".git" else path.name
+        return re.sub(r"[^a-z0-9_-]", "-", name.lower()).strip("-_")[:64].rstrip("-_") or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+def extract_pi(home: Path, cutoff: float, ignored: set, child_ids: set, include_ops: bool, counts: dict, max_turns: int):
     root = home / ".pi/agent/sessions"
     if not root.is_dir():
         return []
@@ -234,6 +266,7 @@ def extract_pi(home: Path, cutoff: float, ignored: set, include_ops: bool, count
         recent_turns = []
         completed_assistant = 0
         valid_session = False
+        has_memory_inject = False
 
         try:
             with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -258,12 +291,16 @@ def extract_pi(home: Path, cutoff: float, ignored: set, include_ops: bool, count
                             valid_session = False
                             break
                         continue
+                    if t == "custom_message" and "<!-- agent-memory-startup:v2 -->" in extract_pi_text(obj.get("content")):
+                        has_memory_inject = True
                     if t != "message":
                         continue
                     msg = obj.get("message")
                     if not isinstance(msg, dict):
                         continue
                     role = msg.get("role")
+                    if role in ("system", "custom") and "<!-- agent-memory-startup:v2 -->" in json.dumps(msg, ensure_ascii=False):
+                        has_memory_inject = True
                     ts = parse_iso_epoch(obj.get("timestamp")) or parse_iso_epoch(msg.get("timestamp"))
                     if role == "user":
                         text = extract_pi_text(msg.get("content"))
@@ -311,10 +348,12 @@ def extract_pi(home: Path, cutoff: float, ignored: set, include_ops: bool, count
             "harness": "pi",
             "session_id": sid,
             "cwd": cwd,
+            "project_key": resolve_project_key(cwd),
             "mtime_epoch": st.st_mtime,
             "mtime_iso": epoch_to_cst(st.st_mtime),
             "resumed": resumed,
-            "is_child_worker": all_user_count <= 1,
+            "is_child_worker": sid in child_ids,
+            "has_memory_inject": has_memory_inject,
             "topic_hint": scrub(first_user_text, 240),
             "user_turns_total": all_user_count,
             "assistant_turns_recent": completed_assistant,
@@ -344,8 +383,8 @@ def run_probe(req: dict) -> dict:
     child_ids = load_child_sessions(home)
     sessions = []
     sessions.extend(extract_agy(home, cutoff, ignored, child_ids, include_ops, counts, max_turns))
-    sessions.extend(extract_pi(home, cutoff, ignored, include_ops, counts, max_turns))
-    # Prioritize main interactive sessions over single-shot delegated workers when capping per host.
+    sessions.extend(extract_pi(home, cutoff, ignored, child_ids, include_ops, counts, max_turns))
+    # Prioritize recorded main sessions over delegated workers when capping per host.
     sessions.sort(key=lambda s: (0 if not s["is_child_worker"] else 1, -s["mtime_epoch"]))
     truncated_sessions = 0
     if len(sessions) > max_sessions:
@@ -389,6 +428,7 @@ def parse_iso_epoch(val: str) -> float:
 
 
 def load_state() -> dict:
+    core.safe_path(MEMORY_DIR, ".dream_state.json")
     if STATE_PATH.is_file():
         try:
             data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
@@ -402,14 +442,6 @@ def load_state() -> dict:
 
     default_epoch = (now_cst() - timedelta(days=7)).timestamp()
     default_iso = datetime.fromtimestamp(default_epoch, tz=CST).isoformat(timespec="seconds")
-    if LEGACY_LAST_DREAM.is_file():
-        raw = LEGACY_LAST_DREAM.read_text(encoding="utf-8").strip()
-        if raw:
-            try:
-                default_epoch = parse_iso_epoch(raw)
-                default_iso = datetime.fromtimestamp(default_epoch, tz=CST).isoformat(timespec="seconds")
-            except Exception:
-                pass
     return {
         "version": 1,
         "hosts": {
@@ -421,10 +453,9 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_PATH.with_name(f".dream_state.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, STATE_PATH)
+    with core.locked(MEMORY_DIR):
+        core.atomic_write(MEMORY_DIR, ".dream_state.json",
+                          (json.dumps(state, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
 
 
 def detect_self_host() -> str:
@@ -619,9 +650,10 @@ def cmd_show(args: argparse.Namespace) -> int:
         role_tag = "worker/delegated" if s.get("is_child_worker") else "main/interactive"
         resumed = " resumed" if s.get("resumed") else ""
         cwd = f" cwd={s['cwd']}" if s.get("cwd") else ""
+        project = f" project={s['project_key']}" if s.get("project_key") else ""
         print(
             f"## [{idx}] {s.get('host')} | {s.get('harness')} | {role_tag}{resumed} | "
-            f"{s.get('mtime_iso')} | id={s.get('session_id')}{cwd}"
+            f"{s.get('mtime_iso')} | id={s.get('session_id')}{cwd}{project}"
         )
         if s.get("resumed") and s.get("topic_hint"):
             print(f"Topic hint: {s['topic_hint']}")
@@ -634,6 +666,8 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_finish(args: argparse.Namespace) -> int:
+    if os.environ.get("REXIAN_CHILD") == "1":
+        raise ValueError("forbidden inside REXIAN_CHILD=1 worker")
     bundle_path = Path(args.bundle)
     if not bundle_path.is_file():
         print(f"[dream-gather] bundle not found: {bundle_path}", file=sys.stderr)
@@ -667,6 +701,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
         ignored.append(env_sid)
     state["ignored_sessions"] = ignored[-300:]
 
+    if not args.no_sync:
+        res = subprocess.run([str(MEMORY_CTL), "sync", "push"], check=False)
+        if res.returncode != 0:
+            raise RuntimeError("memory-ctl sync push failed; cutoffs were not advanced")
     save_state(state)
 
     if not args.keep_bundle:
@@ -680,10 +718,6 @@ def cmd_finish(args: argparse.Namespace) -> int:
         f"unchanged={','.join(unchanged) or 'none'}"
     )
 
-    if not args.no_sync and MEMORY_SYNC_BIN.is_file():
-        res = subprocess.run([str(MEMORY_SYNC_BIN), "push"], check=False)
-        if res.returncode != 0:
-            print("[dream-gather] warning: memory-sync push returned non-zero", file=sys.stderr)
     return 0
 
 
@@ -723,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_finish.add_argument("--bundle", required=True, help="Path to prepared bundle JSON.")
     p_finish.add_argument("--ignore-session", action="append", default=[], help="Conversation ID to ignore on future runs.")
     p_finish.add_argument("--keep-bundle", action="store_true", help="Do not delete bundle file.")
-    p_finish.add_argument("--no-sync", action="store_true", help="Skip memory-sync push after saving state.")
+    p_finish.add_argument("--no-sync", action="store_true", help="Skip memory-ctl sync push after consolidation.")
     p_finish.set_defaults(func=cmd_finish)
 
     p_status = sub.add_parser("status", help="Show per-host dream cutoffs.")

@@ -24,6 +24,8 @@ if [ "$#" -gt 0 ]; then
 	esac
 fi
 
+bash "$DOTFILES_ROOT/bootstrap/agent.sh"
+
 GEMINI_ROOT="$HOME/.gemini"
 AGY_CLI_ROOT="$GEMINI_ROOT/antigravity-cli"
 GEMINI_CONFIG_ROOT="$GEMINI_ROOT/config"
@@ -55,12 +57,19 @@ ensure_real_directory "$AGY_CLI_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/worklog/scripts"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/rexian/scripts"
-ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/memory/scripts"
+ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/memory"
 ensure_real_directory "$GEMINI_CONFIG_ROOT/skills/dream/scripts"
-ensure_real_directory "$GEMINI_ROOT/memory/journal"
+# Remove obsolete managed memory-script symlinks; leave any real local files alone.
+for stale in "$GEMINI_CONFIG_ROOT/skills/memory/scripts/"*; do
+	if [ -L "$stale" ]; then rm "$stale"; fi
+done
+if [ -d "$GEMINI_CONFIG_ROOT/skills/memory/scripts" ]; then
+	rmdir "$GEMINI_CONFIG_ROOT/skills/memory/scripts" 2>/dev/null || true
+fi
 
 log "linking Gemini / Antigravity CLI config into $GEMINI_ROOT"
 apply_manifest ${MANIFEST_GEMINI[@]+"${MANIFEST_GEMINI[@]}"}
+merge_memory_mcp "$GEMINI_CONFIG_ROOT/mcp_config.json" agy
 
 # Merge our named hooks without overwriting other local hooks.
 python3 - "$GEMINI_CONFIG_ROOT/hooks.json" <<'PY'

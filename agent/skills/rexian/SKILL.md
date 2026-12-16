@@ -11,7 +11,7 @@ Use `scripts/rexian` from this skill directory. With agy it is installed at `~/.
 
 | Need | Route | Why |
 | :--- | :--- | :--- |
-| Local read-only inspections (`read_file`, `git status`, `git diff`, `git log`), Feishu `worklog`, `~/.gemini/memory/`, post-review merges, or trivial few-line edits | Direct in main `agy` | Single-turn or coordinator-owned work with no worker overhead |
+| Local read-only inspections (`read_file`, `git status`, `git diff`, `git log`), Feishu `worklog`, `~/.agent/memory/`, post-review merges, or trivial few-line edits | Direct in main `agy` | Single-turn or coordinator-owned work with no worker overhead |
 | Cross-host file slices (`path:start-end`), status checks, or post-delegation `git diff` verification | Synchronous `rexian --read` or `rexian --exec` (`WaitMsBeforeAsync: 5000` to `10000`) | Zero LLM tokens, sub-second startup, exact bytes |
 | Code implementation, multi-file edits or refactoring, isolated worktree Git operations, build, test, or debug loops, multi-turn codebase investigations, parallel tasks, or cross-host multi-step work (on both local and remote hosts) | Async interactive `rexian` worker (`WaitMsBeforeAsync: 500` in `agy`, `bg_run` in standalone `pi`) | Defaults to `pi` (`modelproxy/gpt-6.1-sol-coding`, `high`), runs in a visible Rex window, and returns a settled summary |
 

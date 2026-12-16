@@ -29,6 +29,8 @@ if [ "$#" -gt 0 ]; then
 	esac
 fi
 
+bash "$DOTFILES_ROOT/bootstrap/agent.sh"
+
 PI_HOME="$HOME/.pi"
 PI_ROOT="$PI_HOME/agent"
 PI_SETTINGS_SRC="$DOTFILES_ROOT/agent/pi/settings.json"
@@ -49,10 +51,11 @@ chmod 700 "$PI_ROOT"
 ensure_real_directory "$PI_ROOT/skills/worklog/scripts"
 ensure_real_directory "$PI_ROOT/skills/rexian/scripts"
 ensure_real_directory "$PI_ROOT/skills/memory"
-ensure_real_directory "$PI_ROOT/skills/dream"
+ensure_real_directory "$PI_ROOT/skills/dream/scripts"
 
 log "linking Pi config into $PI_ROOT"
 apply_manifest ${MANIFEST_PI[@]+"${MANIFEST_PI[@]}"}
+merge_memory_mcp "$PI_ROOT/mcp.json" pi
 
 # Merge declarative settings into local ~/.pi/agent/settings.json while preserving
 # runtime changelog keys that pi updates automatically on upgrade.

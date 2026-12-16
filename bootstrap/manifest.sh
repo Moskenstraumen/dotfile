@@ -34,6 +34,18 @@ MANIFEST_REMOTE=(
 	"nvim|$HOME/.config/nvim"
 )
 
+# Shared engine leaves, independent of either client. Runtime memory stays local.
+MANIFEST_AGENT=(
+	"agent/memory/__init__.py|$HOME/.agent/lib/memory/__init__.py"
+	"agent/memory/core.py|$HOME/.agent/lib/memory/core.py"
+	"agent/memory/sync.py|$HOME/.agent/lib/memory/sync.py"
+	"agent/memory/cli.py|$HOME/.agent/lib/memory/cli.py"
+	"agent/memory/mcp_server.py|$HOME/.agent/lib/memory/mcp_server.py"
+	"agent/memory/cli.py|$HOME/.agent/bin/memory-ctl"
+	"agent/memory/mcp_server.py|$HOME/.agent/bin/memory-mcp"
+	"agent/memory/cli.py|${INSTALL_DIR:-$HOME/.local/bin}/memory-ctl"
+)
+
 # Declarative leaves only; credentials, installed packages and runtime state stay local.
 # agent/pi/settings.json is merged by bootstrap/pi.sh instead of symlinked so pi's
 # runtime changelog version writes do not dirty the repository.
@@ -44,6 +56,10 @@ MANIFEST_PI=(
 	"agent/pi/web-search.json|$HOME/.pi/agent/web-search.json"
 	"agent/pi/extensions/list-models.ts|$HOME/.pi/agent/extensions/list-models.ts"
 	"agent/pi/extensions/session-cleanup.ts|$HOME/.pi/agent/extensions/session-cleanup.ts"
+	"agent/pi/extensions/memory-startup.ts|$HOME/.pi/agent/extensions/memory-startup.ts"
+	"agent/skills/memory/SKILL.md|$HOME/.pi/agent/skills/memory/SKILL.md"
+	"agent/skills/dream/SKILL.md|$HOME/.pi/agent/skills/dream/SKILL.md"
+	"agent/skills/dream/scripts/dream-gather|$HOME/.pi/agent/skills/dream/scripts/dream-gather"
 	"agent/skills/worklog/SKILL.md|$HOME/.pi/agent/skills/worklog/SKILL.md"
 	"agent/skills/rexian/SKILL.md|$HOME/.pi/agent/skills/rexian/SKILL.md"
 	"agent/skills/rexian/scripts/rexian|$HOME/.pi/agent/skills/rexian/scripts/rexian"
@@ -65,7 +81,6 @@ MANIFEST_GEMINI=(
 	"agent/gemini/config/inject-memory.py|$HOME/.gemini/config/inject-memory.py"
 	"agent/gemini/config/rex-ops-launch|$HOME/.gemini/config/rex-ops-launch"
 	"agent/skills/memory/SKILL.md|$HOME/.gemini/config/skills/memory/SKILL.md"
-	"agent/skills/memory/scripts/memory-sync|$HOME/.gemini/config/skills/memory/scripts/memory-sync"
 	"agent/skills/dream/SKILL.md|$HOME/.gemini/config/skills/dream/SKILL.md"
 	"agent/skills/dream/scripts/dream-gather|$HOME/.gemini/config/skills/dream/scripts/dream-gather"
 	"agent/skills/rexian/SKILL.md|$HOME/.gemini/config/skills/rexian/SKILL.md"

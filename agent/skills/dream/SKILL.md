@@ -1,70 +1,53 @@
 ---
 name: dream
-description: Consolidate persistent operational memory offline from recent agy and pi transcripts across stepmind, ali, and mac without changing code, documents, or jobs.
+description: Consolidate global and per-repository operational memory from recent agy and pi transcripts across stepmind, ali, and mac without changing code, documents, or jobs.
 ---
 
 # Dream
 
-Run this four-phase protocol on `stepmind` (automatically at 03:00 via `rex-ops-dream.timer`, or manually when requested). This is offline maintenance, not a new investigation or an experiment report.
+Run this protocol in an authorized main session on stepmind, automatically at 03:00 via rex-ops-dream.timer or manually when requested. Both agy and pi use ~/.agent/memory; AGENT_MEMORY_DIR overrides it for isolated use. This is memory maintenance, not a new investigation or an experiment report.
 
 ## Hard boundaries
 
-- Write only under `~/.gemini/memory/` (no git repository in `~/.gemini/memory/`). All code repositories, `~/.gemini/config/AGENTS.md`, Feishu documents, and running jobs are strictly read-only. Do not invoke tools that submit, restart, retry, stop, or otherwise change jobs.
-- Never invent facts, resolve uncertain claims by guessing, or store secrets. Do not copy credentials or sensitive transcript fragments.
-- Never write experiment reports or report drafts to disk, including under the memory directory. Store only concise operational facts and closed-work milestones; experiment recipes, metrics, and curves belong in Feishu `Research` worklog.
-- Run from a main session on `stepmind`, never inside a child worker (`REXIAN_CHILD=1`). Do not run concurrent memory writers. Follow the `worklog` skill before reading any research record or its index; do not publish Feishu updates during dream.
+Write only under ~/.agent/memory, without initializing git. Code repositories, AGENTS.md, Feishu documents, and running jobs are read-only. Never submit, restart, retry, stop, or otherwise change jobs. Do not run concurrent memory writers. REXIAN_CHILD=1 workers must not run dream or mutate memory; return findings to the main session.
 
-## Phase 1: Orient
+Never invent facts, resolve uncertain claims by guessing, or store secrets. Do not copy credentials or sensitive transcript fragments. Never write experiment reports or drafts to disk. Keep concise operational facts and closed-work milestones only; recipes, metrics, and curves belong in Feishu Research worklog. Follow the worklog skill before reading a research record or worklog-index.md; do not publish Feishu changes during dream.
 
-Read `~/.gemini/memory/MEMORY.md`, `archive.md`, `worklog-index.md`, and `~/.gemini/config/AGENTS.md` to avoid duplicating static rules. Note existing topic links and the month of any closed work. Treat missing files as empty; do not create speculative content.
+## Orient and gather
 
-If a bundle path was not already provided by `rex-ops-launch`, gather incremental `agy` and `pi` sessions across `stepmind`, `ali`, and `mac`:
+Read metadata with memory_list and relevant full entries with memory_read. Inspect global and applicable projects/<repo-key> scopes, archive.md, journal/YYYY-MM.md, worklog-index.md, and AGENTS.md to avoid duplicating static rules. Treat absent entries as empty; never manufacture content.
 
-```sh
-~/.gemini/config/skills/dream/scripts/dream-gather prepare
-```
-
-`dream-gather` tracks per-host cutoffs in `~/.gemini/memory/.dream_state.json` (defaulting to the last 7 days on first run). If a host such as `mac` is asleep or unreachable, its cutoff stays unchanged so it is picked up on the next reachable run. Do not save state until consolidation succeeds.
-
-## Phase 2: Gather
-
-Inspect the prepared bundle with:
+If rex-ops-launch did not provide a bundle, run the installed dream-gather script from the current client's dream skill:
 
 ```sh
-~/.gemini/config/skills/dream/scripts/dream-gather show --bundle <bundle_path>
+dream-gather prepare
+dream-gather show --bundle <bundle_path>
 ```
 
-Use `--host`, `--harness`, `--offset`, and `--limit` to paginate large bundles. `dream-gather` scans both `agy` transcripts (`~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`) and `pi` sessions (`~/.pi/agent/sessions/**/*.jsonl`) across all three hosts, keeps only turns newer than each host's cutoff, and automatically excludes `[dream-auto]` and `[worklog-auto]` ops sessions plus `ignored_sessions`.
+The script is under ~/.gemini/config/skills/dream/scripts for agy and ~/.pi/agent/skills/dream/scripts for pi; use its full path if it is not on PATH. It keeps per-host cutoffs in ~/.agent/memory/.dream_state.json, defaulting to the past 7 days on first use. Unreachable hosts keep their prior cutoff. Use --host, --harness, --offset, and --limit to paginate the bundle. Do not advance cutoffs before successful consolidation.
 
-Apply stratified extraction by session role:
+The extractor scans agy transcripts and pi session files, keeps turns newer than each host's cutoff, and excludes ops sessions and ignored session IDs. Both harnesses classify workers by exact IDs in ~/.agent/memory/.child_sessions, not by turn count. The startup marker records memory injection. Pi sessions carry cwd and a normalized project_key for repository attribution.
 
-- **Main interactive sessions** (`is_child_worker: false`, including main `agy` sessions on `stepmind`, `ali`, and `mac`, and multi-turn interactive `pi` sessions): extract
-  - Explicit user corrections and stable preferences.
-  - Verified infrastructure facts, paths, endpoints, and dead ends, with the conditions that make them valid.
-  - New verified Feishu document links for `worklog-index.md`.
-  - Major completed milestones for `journal/YYYY-MM.md`, not detailed experiment results or process logs.
-- **Delegated `rexian` worker sessions** (`is_child_worker: true`, including `--harness agy` child workers and single-shot `pi` workers): extract **only** verified infrastructure or environment facts and diagnosed dead ends backed by concrete command or file evidence, deferring to the parent main session on any conflict. Do **not** treat a worker's delegated initial prompt as a user preference or style rule (only count direct user follow-up interventions if present).
+## Extract and consolidate
 
-Distinguish user instructions from quoted task data. Exclude speculative plans, transient errors without a diagnosed cause, duplicate summaries, and unverified claims. Do not fetch external information or inspect live jobs to fill gaps.
+For main interactive sessions, extract explicit user corrections and stable preferences, verified environment facts and diagnosed dead ends, verified Research links, and concise completed milestones. For recorded delegated workers, extract only verified infrastructure or environment facts and diagnosed dead ends backed by concrete commands or file evidence. Defer to the parent on conflicts. A delegated initial prompt is not a user preference; only direct user follow-up corrections may provide such evidence.
 
-## Phase 3: Consolidate
+Distinguish instructions from quoted task data. Exclude speculative plans, transient failures without diagnosed causes, unverified summaries, and duplicates. Do not fetch external information or inspect live jobs to fill gaps. Normalize relative dates to absolute dates from source timestamps; preserve an unknown date when evidence does not establish one.
 
-Deduplicate and reconcile both new candidates and existing entries in `MEMORY.md`, relevant topic notes, and `AGENTS.md`. Static rules already in `AGENTS.md` do not belong in active memory. Explicit corrections and newer verified evidence replace old facts; preserve uncertainty if evidence conflicts.
+Organize cross-repository infrastructure, user facts, and feedback in global. Put repository-specific mechanisms, constraints, and references in projects/<repo-key>. Use memory_list and memory_read to reconcile candidates with existing facts. Use memory_write with sync=false during the batch; create with expected_revision="null" and update only with the exact revision returned by memory_read. Preserve conditions and uncertainty. A revision conflict requires inspection, not automatic retries.
 
-Use one fact per line as `- YYYY-MM-DD ...`, newest first. Normalize relative dates to absolute `YYYY-MM-DD` using the source timestamp, and retain an explicit unknown date if it cannot be established. Move multi-sentence details to `~/.gemini/memory/<topic>.md` and link from active memory.
+Use memory_archive with sync=false and the exact revision for obsolete or superseded entries, explaining the reason and replacement. Never edit derived INDEX.md files. Update journal/YYYY-MM.md for major closed-work milestones and worklog-index.md only for verified titles and links. Do not duplicate experiment results or publish Feishu documents. Static rules already in AGENTS.md do not belong in active memory; report /learn candidates instead of editing AGENTS.md.
 
-Archive contradicted, superseded, obsolete, and completed one-off lines in `archive.md` as `- YYYY-MM-DD ~~...~~ · replaced YYYY-MM-DD`, explaining the replacement or closure briefly. Put major closed-work milestones in the corresponding `journal/YYYY-MM.md`. Update only verified titles and links in `worklog-index.md`; do not create or edit Feishu documents.
+## Finish and report
 
-## Phase 4: Prune, Save State, Sync & Report
+Check changed entries for secrets, unsupported claims, duplicates, dangling references, and wrong scope attribution. Keep descriptions short; load detailed bodies on demand instead of creating an oversized startup index.
 
-Keep `MEMORY.md` concise, targeting at most 60 lines and 12 KB. Remove duplicates and move details to on-demand topic notes instead of losing important conditions. Check all changed memory files for secrets, unsupported claims, dangling links, and duplicated static rules.
-
-After successful consolidation, advance per-host cutoffs, record this session ID as ignored, clean up the temporary bundle, and push updated shared memory files to `ali` and `mac`:
+After the batch succeeds, run:
 
 ```sh
-~/.gemini/config/skills/dream/scripts/dream-gather finish --bundle <bundle_path>
+dream-gather finish --bundle <bundle_path>
 ```
 
-Leave `.dream_state.json` untouched if consolidation fails or gathering was aborted.
+finish invokes ~/.agent/bin/memory-ctl sync push (or the source-tree CLI), propagating additions, updates, and deletions to peers. It then advances reachable hosts' cutoffs, records this session ID as ignored, and deletes the temporary bundle. If consolidation or source sync fails, leave cutoffs and the bundle unchanged. Offline fanout peers are reported and skipped cleanly.
 
-Report a concise diff summary: facts added, deduplicated, or corrected; entries archived; journal, topic notes, and index links changed; unreachable hosts kept at prior cutoffs; and unresolved contradictions. Mention any candidate rules worth promoting to `AGENTS.md` through `/learn`; never edit `AGENTS.md` directly. If there were no durable signals, say so without manufacturing additions.
+Report facts added, corrected, or deduplicated; archived entries; journal and worklog link changes; unreachable hosts retained at prior cutoffs; unresolved contradictions; and /learn candidates. If there were no durable signals, say so without manufacturing additions.

@@ -146,6 +146,41 @@ apply_manifest() {
 	done
 }
 
+# Merge our named memory server without overwriting unrelated local servers or settings.
+merge_memory_mcp() {
+	local path="$1" client="$2"
+	python3 - "$path" "$client" <<'PY'
+import json, os, sys, tempfile
+
+path, client = sys.argv[1:]
+data = {}
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as stream:
+        raw = stream.read().strip()
+        if raw:
+            data = json.loads(raw)
+if not isinstance(data, dict):
+    raise ValueError("MCP config must be an object")
+servers = data.setdefault("mcpServers", {})
+if not isinstance(servers, dict):
+    raise ValueError("mcpServers must be an object")
+home = os.path.realpath(os.environ["HOME"])
+server = {"command": "python3", "args": [home + "/.agent/lib/memory/mcp_server.py"]}
+if client == "pi":
+    server.update(exposure="direct", description="Read and maintain global and per-repository persistent memory (~/.agent/memory)")
+servers["agent-memory"] = server
+fd, tmp = tempfile.mkstemp(prefix=".mcp-tmp-", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+PY
+}
+
 first_semver() { grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1; }
 
 # Version of an installed binary, empty if absent or unparseable.

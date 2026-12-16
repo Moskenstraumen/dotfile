@@ -20,6 +20,7 @@ MANIFEST_LOCAL=(
 	"skhd|$HOME/.config/skhd"
 	"sketchybar|$HOME/.config/sketchybar"
 	"nvim|$HOME/.config/nvim"
+	"rex|$HOME/.config/rex"
 	"karabiner/karabiner.json|$HOME/.config/karabiner/karabiner.json"
 )
 

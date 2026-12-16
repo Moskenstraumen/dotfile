@@ -64,11 +64,11 @@ def call_tool(name: str, arguments: dict) -> dict:
     schema = definition["inputSchema"]
     if not isinstance(arguments, dict) or set(arguments) - set(schema["properties"]) or set(schema["required"]) - set(arguments):
         raise core.MemoryError("invalid tool arguments")
-    for key, value in arguments.items():
+    args = {key: value for key, value in arguments.items() if value is not None or key in schema["required"]}
+    for key, value in args.items():
         kind = schema["properties"][key]["type"]
         if not {"string": isinstance(value, str), "integer": type(value) is int, "boolean": type(value) is bool}[kind]:
             raise core.MemoryError(f"invalid argument type: {key}")
-    args = dict(arguments)
     should_sync = args.pop("sync", True)
     if name == "memory_list":
         return core.list_entries(**args)

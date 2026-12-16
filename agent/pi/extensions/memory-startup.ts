@@ -55,6 +55,7 @@ export default function memoryStartup(pi: ExtensionAPI) {
 				ctx.ui.notify(`Memory: ${status.global_entries} global entries; ${projects.length} projects\n${status.root}`, "info");
 				if (!ctx.hasUI) return;
 				const scopes = process.env.REXIAN_CHILD === "1" ? projects : ["global", ...projects.map((key) => `project: ${key}`)];
+				if (!scopes.length) { ctx.ui.notify("No readable memory scopes", "info"); return; }
 				const choice = await ctx.ui.select("Browse memory (read-only)", scopes);
 				if (!choice) return;
 				const scope = choice === "global" ? ["--scope", "global"] : ["--scope", "project", "--project", choice.replace(/^project: /, "")];

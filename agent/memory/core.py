@@ -400,7 +400,7 @@ def archive_entry(scope: str, name: str, expected_revision: str, reason: str, re
         content = read_bytes(root, "archive.md").decode("utf-8") if archive.exists() else "# Archive\n\n"
         if not re.search(r"(?m)^# Archive$", content):
             raise MemoryError("archive.md must contain # Archive")
-        content = re.sub(r"(?m)^# Archive\n?", "# Archive\n" + line, content, count=1)
+        content = re.sub(r"(?m)^# Archive\n?", lambda _m: "# Archive\n" + line, content, count=1)
         atomic_write(root, "archive.md", content.encode("utf-8"))
         safe_path(root, target).unlink()
         count = rebuild_index(root, relative)

@@ -17,7 +17,9 @@ Use `scripts/rexian` from this skill directory. With agy it is installed at `~/.
 
 `--host` accepts `stepmind`, `ali`, `mac`, or `local`. It defaults to `REXIAN_SELF_HOST` when set; otherwise Darwin selects `mac`, the CPFS workspace selects `ali`, `/data/projects` selects `stepmind`, and other hosts select `local`. Commands for the detected self host or `local` use local Rex; other hosts use `rex -S HOST`.
 
-Set `--cwd` to a path on the target host. It defaults to `/mnt/cpfs/xuyucheng-fileset` on `ali`, `/data/projects` on `stepmind`, and the caller's current directory elsewhere. Use `--rex-session ID_OR_LABEL` to select a specific Rex session. Otherwise Rexian uses the first existing session, creating `work` only if none exists.
+Set `--cwd` to a path on the target host. It defaults to `/mnt/cpfs/xuyucheng-fileset` on `ali`, `/data/projects` on `stepmind`, and the caller's current directory elsewhere. `--cwd` does not select a Rex session.
+
+Use `--rex-session ID_OR_LABEL` to select a specific Rex session. Without it, local calls use the caller's current Rex session when it is present in the session list. Otherwise Rexian uses the sole existing session, or creates `work` if none exists. If multiple sessions remain and no current session can be determined, worker window operations (dispatch, `--attach-block`, wait, and `--close-window`) fail before acting, tell the caller to pass `--rex-session`, and list available session labels and IDs. Non-window `--read`, `--exec`, and `--answer --no-wait` calls retain the first-session fallback; a remote host's reported current session is not used.
 
 ### File reads and shell checks
 

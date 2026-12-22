@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1061,6 +1063,133 @@ def print_worker(result: dict, as_json: bool) -> int:
     return 0 if result.get("ok") else 1
 
 
+def private_runtime_dir(kind: str) -> Path:
+    root = Path(f"/tmp/rexian-{os.getuid()}")
+    directory = root / kind
+    for path in (root, directory):
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError(f"unsafe Rexian runtime directory: {path}")
+        path.chmod(0o700)
+    return directory
+
+
+def prune_stale_runtime_files(max_age_sec: int = 86400) -> None:
+    cutoff = time.time() - max_age_sec
+    for kind in ("results", "logs"):
+        for path in private_runtime_dir(kind).iterdir():
+            try:
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mtime < cutoff:
+                    path.unlink()
+            except FileNotFoundError:
+                pass  # Another monitor may have pruned this file already.
+
+
+def worker_result_file(job_id: str) -> Path:
+    job_id = str(uuid.UUID(job_id))
+    return Path(f"/tmp/rexian-{os.getuid()}/results/result-{job_id}.json")
+
+
+def write_worker_result(result: dict) -> Path:
+    prune_stale_runtime_files()
+    path = worker_result_file(result["job_id"])
+    result["result_file"] = str(path)
+    fd, temporary = tempfile.mkstemp(prefix=".result-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(result, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return path
+
+
+def run_settle_callback(command: str, result: dict) -> None:
+    # Do not propagate callback defaults or stale worker identity into callbacks.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("REXIAN_")}
+    fields = {
+        "STATE": "state", "NAME": "label", "HOST": "host", "JOB_ID": "job_id",
+        "WINDOW_ID": "window_id", "BLOCK_ID": "block_id", "SESSION_ID": "session_id",
+        "REX_SESSION": "rex_session_id", "RESULT_FILE": "result_file",
+        "EXIT_CODE": "exit_code", "CALLBACK_CONTEXT": "callback_context",
+    }
+    env.update({f"REXIAN_{key}": str(result.get(field) if result.get(field) is not None else "")
+                for key, field in fields.items()})
+    shell = ["/bin/zsh", "-lc"] if Path("/bin/zsh").is_file() else ["/bin/sh", "-c"]
+    try:
+        with subprocess.Popen([*shell, command], env=env, stdin=subprocess.DEVNULL,
+                              stdout=sys.stderr, stderr=sys.stderr, start_new_session=True) as child:
+            try:
+                code = child.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                print("[rexian] on-settle callback timed out after 60s", file=sys.stderr)
+                return
+        if code:
+            print(f"[rexian] on-settle callback exited {code}", file=sys.stderr)
+    except OSError as exc:
+        print(f"[rexian] on-settle callback failed: {exc}", file=sys.stderr)
+
+
+def finish_worker(args, result: dict) -> int:
+    if result["state"] in ("error", "exited"):
+        result["state"] = "failed"
+    code = 0 if result.get("ok") else 1
+    if result.get("exit_code") is None:
+        result["exit_code"] = code
+    result["window_open"] = bool(result.get("kept_open"))
+    if args.callback_context:
+        result["callback_context"] = args.callback_context
+    if args.result_file or args.on_settle or args.callback_context or args.detach:
+        write_worker_result(result)
+    if args.on_settle:
+        run_settle_callback(args.on_settle, result)
+    return print_worker(result, args.json)
+
+
+def detach_worker(args, result: dict, wait_context: dict) -> int:
+    prune_stale_runtime_files()
+    result_file = worker_result_file(result["job_id"])
+    log = private_runtime_dir("logs") / f"detach-{result['job_id']}.log"
+    command = [sys.executable, str(Path(__file__).resolve()),
+               "--attach-block", result["block_id"], "--job-id", result["job_id"],
+               "--harness", args.harness, "--host", args.host,
+               "--rex-session", result["rex_session_id"], "--cwd", args.cwd,
+               "--timeout", str(args.timeout), "--name", result["label"],
+               "--on-settle", args.on_settle, "--callback-context", args.callback_context,
+               "--_result-file", str(result_file), "--_wait-context", json.dumps(wait_context)]
+    if result["window_id"]:
+        command += ["--attach-window", result["window_id"]]
+    if result["session_id"]:
+        command += ["--session-id", result["session_id"]]
+    if args.keep_open:
+        command.append("--keep-open")
+    fd, temporary = tempfile.mkstemp(prefix=".detach-", dir=log.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            os.replace(temporary, log)
+            subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=stream)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    launch = {**result, "ok": True, "state": "detached", "name": result["label"],
+              "result_file": str(result_file), "detach_log": str(log)}
+    if args.json:
+        print(json.dumps(launch, ensure_ascii=False, indent=2))
+    else:
+        print(f"[rexian] detached host={args.host} name={result['label']} "
+              f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} "
+              f"block_id={result['block_id']} job_id={result['job_id']} "
+              f"result_file={result_file} detach_log={log}")
+    return 0
+
+
 def handle_worker(args) -> int:
     if args.attach_block or args.answer is not None:
         sid = args.session_id or (args.job_id if args.harness == "pi" else "")
@@ -1104,6 +1233,13 @@ def handle_worker(args) -> int:
         rex_sid, wid, bid = started["rex_session_id"], started["window_id"], started["block_id"]
         print(f"[rexian] started host={args.host} rex_session_id={rex_sid} window_id={wid} block_id={bid} job_id={job_id}", file=sys.stderr, flush=True)
 
+    if args.wait_context:
+        context = json.loads(args.wait_context)
+        baseline = context["baseline"]
+        started_at = context["started_at"]
+        prompt_sig = context["prompt_sig"]
+    else:
+        context = {}
     deadline = time.time() + args.timeout if args.timeout > 0 else None
     reconnect_attempts = 0
     request = envelope_request({
@@ -1116,8 +1252,8 @@ def handle_worker(args) -> int:
     result = {"host": args.host, "harness": args.harness, "label": label,
               "session_id": sid, "rex_session_id": rex_sid,
               "window_id": wid, "block_id": bid, "job_id": job_id}
-    answered_tool_call_id = ""
-    answered_at = 0.0
+    answered_tool_call_id = context.get("answered_tool_call_id", "")
+    answered_at = context.get("answered_at", 0.0)
     if args.answer is not None:
         payload = json.loads(sys.stdin.read() if args.answer == "-" else args.answer)
         if not isinstance(payload, dict):
@@ -1126,19 +1262,24 @@ def handle_worker(args) -> int:
             payload["toolCallId"] = args.tool_call_id
         verdict = host_probe(args, {"action": "answer", "job_id": job_id, "payload": payload}, timeout=20, cwd="/tmp")
         if not verdict.get("ok"):
-            return print_worker({**result, "ok": False, "state": "answer_rejected", "kept_open": True,
+            return finish_worker(args, {**result, "ok": False, "state": "answer_rejected", "kept_open": True,
                                  "answer_result": verdict,
-                                 "message": f"{verdict.get('code') or 'error'}: {verdict.get('reason') or 'answer rejected'}"}, args.json)
+                                 "message": f"{verdict.get('code') or 'error'}: {verdict.get('reason') or 'answer rejected'}"})
         if args.no_wait:
-            return print_worker({**result, "ok": True, "state": "answered", "kept_open": True,
+            return finish_worker(args, {**result, "ok": True, "state": "answered", "kept_open": True,
                                  "answer_result": verdict,
-                                 "message": f"answered tool_call_id={verdict.get('toolCallId') or ''}"}, args.json)
+                                 "message": f"answered tool_call_id={verdict.get('toolCallId') or ''}"})
         answered_tool_call_id = str(verdict.get("toolCallId") or "")
         answered_at = time.time()
+    if args.detach:
+        return detach_worker(args, result, {
+            "baseline": baseline, "started_at": started_at, "prompt_sig": prompt_sig,
+            "answered_tool_call_id": answered_tool_call_id, "answered_at": answered_at,
+        })
     while True:
         if deadline is not None and time.time() >= deadline:
-            return print_worker({**result, "ok": False, "state": "timeout", "kept_open": True,
-                                 "message": f"timed out after {args.timeout}s; worker remains open, reattach with these IDs"}, args.json)
+            return finish_worker(args, {**result, "ok": False, "state": "timeout", "kept_open": True,
+                                 "message": f"timed out after {args.timeout}s; worker remains open, reattach with these IDs"})
         seconds = min(180, max(1, deadline - time.time())) if deadline else 180
         try:
             snap = run_lua(args.host, {
@@ -1155,8 +1296,8 @@ def handle_worker(args) -> int:
             # deterministic script or probe failure is not a reconnect request.
             transient = is_transient_connection_error(str(exc))
             if not transient:
-                return print_worker({**result, "ok": False, "state": "error", "kept_open": True,
-                                     "message": str(exc)}, args.json)
+                return finish_worker(args, {**result, "ok": False, "state": "error", "kept_open": True,
+                                     "message": str(exc)})
             # Never retry a failed worker or silently launch a replacement.
             reconnect_attempts += 1
             delay = min(10, 2 * reconnect_attempts)
@@ -1170,8 +1311,8 @@ def handle_worker(args) -> int:
         try:
             info = decode_envelope(snap["probe_raw"], request["envelope_token"]) if snap.get("probe_raw") else {}
         except (ValueError, RuntimeError) as exc:
-            return print_worker({**result, "ok": False, "state": "error",
-                                 "kept_open": not snap.get("closed"), "message": str(exc)}, args.json)
+            return finish_worker(args, {**result, "ok": False, "state": "error",
+                                 "kept_open": not snap.get("closed"), "message": str(exc)})
         if info.get("session_id"):
             result["session_id"] = request["session_id"] = info["session_id"]
         if info.get("session_file"):
@@ -1180,16 +1321,16 @@ def handle_worker(args) -> int:
         result.update(reply=info.get("reply") or "", usage=info.get("usage"))
         # Authentication takes precedence even when the transcript has an error.
         if snap.get("auth_needed"):
-            return print_worker({**result, "ok": False, "state": "auth_required", "kept_open": True,
-                                 "screen": snap.get("screen"), "message": "authenticate in the existing Rex window, then reattach"}, args.json)
+            return finish_worker(args, {**result, "ok": False, "state": "auth_required", "kept_open": True,
+                                 "screen": snap.get("screen"), "message": "authenticate in the existing Rex window, then reattach"})
         if snap.get("state") == "window_closed":
-            return print_worker({**result, "ok": False, "state": "window_closed", "kept_open": False,
-                                 "message": snap.get("message")}, args.json)
+            return finish_worker(args, {**result, "ok": False, "state": "window_closed", "kept_open": False,
+                                 "message": snap.get("message")})
         if snap.get("exited"):
-            return print_worker({**result, "ok": False, "state": "exited",
+            return finish_worker(args, {**result, "ok": False, "state": "exited",
                                  "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
                                  "screen": snap.get("screen"),
-                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"}, args.json)
+                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"})
         is_blocked = snap.get("osc_state") == "blocked" or bool(info.get("blocked"))
         if is_blocked and answered_tool_call_id and snap.get("osc_kind") in (None, "", "question"):
             if (not info.get("blocked")
@@ -1214,20 +1355,20 @@ def handle_worker(args) -> int:
                 )
             else:
                 message = "answer the blocking dialog in the existing Rex window, then reattach with these IDs" + session_hint
-            return print_worker({**result, "ok": False, "state": "blocked", "blocked_kind": blocked_kind,
+            return finish_worker(args, {**result, "ok": False, "state": "blocked", "blocked_kind": blocked_kind,
                                  "blocked_message": blocked_message, "kept_open": True,
                                  "bridge_available": bool(info.get("bridge_available")),
                                  "pending_questions": pending_questions, "screen": snap.get("screen"),
-                                 "message": message}, args.json)
+                                 "message": message})
         if info.get("settled"):
             error = info.get("error") or ""
-            return print_worker({**result, "ok": not error, "state": "error" if error else "done",
-                                 "kept_open": args.keep_open, "message": error or None}, args.json)
+            return finish_worker(args, {**result, "ok": not error, "state": "error" if error else "done",
+                                 "kept_open": args.keep_open, "message": error or None})
         if snap.get("osc_state") in ("error", "failed"):
-            return print_worker({**result, "ok": False, "state": "error",
+            return finish_worker(args, {**result, "ok": False, "state": "error",
                                  "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
                                  "screen": snap.get("screen"),
-                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"}, args.json)
+                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"})
 
 
 def main() -> int:
@@ -1250,6 +1391,12 @@ def main() -> int:
     parser.add_argument("--answer", help="JSON answer payload for an open pi ask_user_question dialog, or '-' to read stdin")
     parser.add_argument("--tool-call-id", default="", help="target ask_user_question toolCallId for --answer (auto-resolved if only one is open)")
     parser.add_argument("--no-wait", action="store_true", help="with --answer, return immediately after delivering the answer instead of waiting for completion")
+    parser.add_argument("--detach", action="store_true", help="return after launch or answer delivery; monitor settlement in a detached subprocess")
+    parser.add_argument("--on-settle", default="", metavar="SHELL_CMD",
+                        help="run a callback after writing the settlement result (defaults to REXIAN_ON_SETTLE with --detach)")
+    parser.add_argument("--callback-context", default="", metavar="TEXT", help="opaque context passed to the result and callback")
+    parser.add_argument("--_result-file", dest="result_file", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--_wait-context", dest="wait_context", default="", help=argparse.SUPPRESS)
     parser.add_argument("--read", dest="read_specs", action="append", metavar="PATH[:START-END]")
     parser.add_argument("--exec", dest="exec_cmd", metavar="SHELL_CMD")
     parser.add_argument("--timeout", type=int, help="seconds; default 14400 for workers, 60 for read/exec; 0=unlimited")
@@ -1258,6 +1405,10 @@ def main() -> int:
     parser.add_argument("--raw", action="store_true", help="raw read/exec bytes, without headers")
     parser.add_argument("--json", action="store_true", help="machine-readable result")
     args = parser.parse_args()
+    if args.detach and not args.on_settle:
+        args.on_settle = os.environ.get("REXIAN_ON_SETTLE", "")
+    if args.detach and (args.read_specs or args.exec_cmd is not None or args.close_window or args.no_wait):
+        parser.error("--detach cannot be combined with --read, --exec, --close-window, or --no-wait")
     if os.environ.get("REXIAN_CHILD") == "1":
         parser.error("nested rexian execution is forbidden inside a rexian worker")
     if args.timeout is not None and args.timeout < 0:
@@ -1286,9 +1437,16 @@ def main() -> int:
         parser.error("--attach-window requires --attach-block")
     if args.job_id:
         try:
-            uuid.UUID(args.job_id)
+            args.job_id = str(uuid.UUID(args.job_id))
         except ValueError:
             parser.error("--job-id must be a UUID")
+    if (args.detach or args.on_settle or args.callback_context) and args.attach_block and not args.job_id:
+        parser.error("detached or callback reattachment requires --job-id")
+    if args.result_file or args.wait_context:
+        if args.detach or not args.attach_block or not args.job_id:
+            parser.error("internal monitor flags require --attach-block and --job-id, without --detach")
+        if args.result_file != str(worker_result_file(args.job_id)):
+            parser.error("--_result-file must be the job's fixed /tmp Rexian result path")
     args.cwd = args.cwd or default_cwd(args.host)
     if args.timeout is None:
         args.timeout = 60 if args.read_specs or args.exec_cmd is not None else 14400

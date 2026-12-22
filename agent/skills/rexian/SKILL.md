@@ -13,6 +13,7 @@ Use `scripts/rexian`: `~/.gemini/config/skills/rexian/scripts/rexian` for agy or
 - `--host` accepts `stepmind`, `ali`, `mac`, or `local`; defaults to `REXIAN_SELF_HOST`, otherwise Darwin → mac, CPFS workspace → ali, `/data/projects` → stepmind, otherwise local. Self-host and local calls use local Rex; others use `rex -S HOST`.
 - `--cwd` is on the target host, defaulting to `/mnt/cpfs/xuyucheng-fileset` on ali, `/data/projects` on stepmind, and the caller's cwd elsewhere; it does not select a Rex session.
 - `--rex-session ID_OR_LABEL` selects a session. Without it, local calls prefer the caller's current listed session, otherwise the sole session, or create `work` if none. Ambiguous window operations fail before acting and list sessions: pass `--rex-session`. Non-window `--read`, `--exec`, and `--answer --no-wait` retain first-session fallback; remote reported current sessions are ignored.
+- `--create-session --rex-session LABEL` creates the label on the target host if missing, for standalone launches or worker dispatch. Existing sessions are reused; without `--create-session`, missing selectors fail. The option requires `--rex-session` and rejects selectors starting with `session:`.
 
 ## Reads and shell checks
 ```sh
@@ -35,6 +36,15 @@ scripts/rexian --host stepmind --rex-session SESSION_ID --close-window WINDOW_ID
 - Defaults on every host: `--harness pi`, `modelproxy/gpt-6.1-sol-coding`, `high` thinking, `PI_PROGRAM_STATUS=1`; explicit `--harness agy` uses `gemini-4-neon`, `high` effort, and status reporting. Override with `--model` and `--effort`. Workers are visible normal Rex windows with `focus = false`; Rexian neither switches nor launches clients.
 - `--session-id` resumes a harness conversation. Worker `--timeout` defaults to 14400 seconds; zero is unlimited. Settlement requires a final response and completed background work. Done and failed windows close unless `--keep-open`; blocked and authentication windows remain open.
 - Start and result output include Rex session, window, block, and job IDs. Timeout or disconnect never stops or relaunches the worker; reattach with those IDs. `--attach-block` discovers its window if omitted; `--job-id` recovers transcript or state, and pass `--session-id` for resumed conversations. `--json` includes reply, state, IDs, usage, and `window_open`.
+
+## Standalone interactive sessions
+```sh
+scripts/rexian --host local --rex-session studio --create-session --cwd /data/projects/dotfile --standalone --name research --harness pi
+scripts/rexian --host mac --standalone --harness agy --session-id UUID --prompt 'Continue the investigation.'
+```
+- `--standalone` opens an independent top-level pi or agy window and returns immediately. Default harness, model, and effort match workers; worker identity and inherited callback defaults are cleared. No `REXIAN_CHILD=1`, Pi ask-user bridge, monitor, or auto-close is installed; the window stays open without focus changes.
+- New sessions require `--name`; `--session-id` resumes a conversation with its existing name or a cwd-based fallback. Explicit `--prompt` must contain non-whitespace text; otherwise stdin is read only when non-interactive, and empty input opens a blank harness.
+- Standalone excludes `--read`, `--exec`, `--close-window`, `--attach-block`, `--attach-window`, `--answer`, `--tool-call-id`, `--no-wait`, `--detach`, `--on-settle`, `--callback-context`, and internal monitor flags. Workers still cannot invoke Rexian, including standalone. Text and `--json` return launch IDs, not settlement results; JSON reports `state: "standalone"`, `kept_open: true`, and `window_open: true`.
 
 ## Detached settlement and callbacks
 ```sh

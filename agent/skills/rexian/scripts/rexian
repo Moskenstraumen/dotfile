@@ -831,7 +831,9 @@ def rex_json(host: str, argv: list[str], retries: int = 2, rpc_timeout: int = 25
 
 
 def resolve_rex_session(host: str, selector: str = "", retries: int = 2, rpc_timeout: int = 25,
-                        require_unambiguous: bool = False) -> str:
+                        require_unambiguous: bool = False, create_if_missing: bool = False) -> str:
+    if create_if_missing and (not selector or selector.startswith("session:")):
+        raise ValueError("--create-session requires --rex-session LABEL, not a session: ID")
     listing = rex_json(
         host,
         ["do", "-e", guard_lua_errors(
@@ -847,7 +849,17 @@ def resolve_rex_session(host: str, selector: str = "", retries: int = 2, rpc_tim
         for session in sessions:
             if selector in (session["session_id"], session.get("label")):
                 return session["session_id"]
-        raise RuntimeError(f"Rex session not found on {host}: {selector}")
+        if not create_if_missing:
+            raise RuntimeError(f"Rex session not found on {host}: {selector}")
+        return rex_json(
+            host,
+            ["do", "-e", guard_lua_errors(
+                'local r,e=rex.call("session.create",{label=' + json.dumps(selector, ensure_ascii=False)
+                + '}); if e then error(e,0) end; return r'
+            )],
+            retries=retries,
+            rpc_timeout=min(30, max(25, rpc_timeout)),
+        )["session_id"]
     if is_local_host(host):
         current_sid = listing.get("session_id") or ""
         if current_sid and any(session["session_id"] == current_sid for session in sessions):
@@ -1029,6 +1041,81 @@ def worker_command(args, prompt: str, job_id: str, session_id: str, baseline: di
     return command
 
 
+def standalone_command(args, prompt: str, session_id: str, baseline: dict, label: str) -> list[str]:
+    boot = (
+        "unset REXIAN_CHILD REXIAN_JOB_ID REXIAN_STATE_FILE REXIAN_TTY REXIAN_BRIDGE_SOCK REXIAN_ON_SETTLE "
+        "ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID "
+        "ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_SOURCE_METADATA PI_CODING_AGENT_DIR; "
+        'export PATH="$HOME/.agent/bin:$HOME/.local/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:$PATH"; '
+    )
+    if args.harness == "agy":
+        boot += 'export AGY_CLI_DISABLE_AUTO_UPDATE=true GODEBUG=http2client=0; '
+    boot += 'cd -- "$1" && shift 1 && exec "$@"'
+    command = ["zsh", "-lc", boot, "rexian-" + args.harness, args.cwd, baseline["bin_path"]]
+    model = args.model or HARNESS_DEFAULTS[args.harness][0]
+    effort = args.effort or HARNESS_DEFAULTS[args.harness][1]
+    if args.harness == "agy":
+        command += ["--dangerously-skip-permissions"]
+        if session_id:
+            command += ["-r", session_id]
+        command += ["--model", model, "--effort", effort]
+        if prompt.strip():
+            command += ["-i", prompt]
+    else:
+        if baseline.get("session_file"):
+            command += ["--session", baseline["session_file"]]
+        elif session_id:
+            command += ["--session-id", session_id]
+        command += ["--name", label, "--model", model, "--thinking", effort]
+        if prompt.strip():
+            command += ["--", prompt]
+    return command
+
+
+def handle_standalone(args) -> int:
+    if args.prompt is not None:
+        prompt = args.prompt
+        if not prompt.strip():
+            raise ValueError("--standalone requires non-empty text when --prompt is supplied")
+    else:
+        prompt = "" if sys.stdin.isatty() else sys.stdin.read()
+    rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True,
+                                  create_if_missing=args.create_session)
+    sid = args.session_id or ""
+    baseline = host_probe(args, {"action": "baseline", "harness": args.harness, "session_id": sid},
+                          rex_session=rex_sid)
+    if not baseline.get("bin_found"):
+        raise RuntimeError(f"{args.harness} is not installed on {args.host}")
+    if args.session_id and not baseline.get("found"):
+        raise RuntimeError(f"{args.harness} session not found on {args.host}: {args.session_id}")
+    label = args.name or baseline.get("session_name")
+    if not label:
+        if args.session_id:
+            label = f"{Path(args.cwd).name}:{args.session_id[:8]}"
+        else:
+            raise ValueError("--name is required for a new standalone session")
+    started = run_lua(args.host, {
+        "mode": "start", "host": args.host, "rex_session": rex_sid, "cwd": args.cwd,
+        "label": label, "idempotency_key": f"rexian-standalone-{uuid.uuid4()}",
+        "command": standalone_command(args, prompt, sid, baseline, label),
+    })
+    result = {
+        "ok": True, "state": "standalone", "host": args.host, "harness": args.harness,
+        "label": label, "name": label, "cwd": args.cwd,
+        "model": args.model or HARNESS_DEFAULTS[args.harness][0],
+        "effort": args.effort or HARNESS_DEFAULTS[args.harness][1], "session_id": sid,
+        "rex_session_id": started["rex_session_id"], "window_id": started["window_id"],
+        "block_id": started["block_id"], "kept_open": True, "window_open": True,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"[rexian] standalone host={args.host} harness={args.harness} name={label} "
+              f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} "
+              f"block_id={result['block_id']} cwd={args.cwd}")
+    return 0
+
+
 def print_worker(result: dict, as_json: bool) -> int:
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1198,14 +1285,16 @@ def handle_worker(args) -> int:
         baseline = {}
         started_at = time.time() - 60
         prompt_sig = ""
-        rex_sid = (resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True)
+        rex_sid = (resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True,
+                                       create_if_missing=args.create_session)
                    if args.attach_block else args.rex_session or "")
         wid, bid = args.attach_window, args.attach_block
     else:
         prompt = args.prompt if args.prompt is not None else sys.stdin.read()
         if not prompt.strip():
             raise ValueError("non-empty prompt required via --prompt or stdin")
-        rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True)
+        rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True,
+                                      create_if_missing=args.create_session)
         baseline_request = {"action": "baseline", "harness": args.harness,
                             "session_id": args.session_id or ""}
         if args.harness == "pi":
@@ -1376,27 +1465,29 @@ def main() -> int:
     parser.add_argument("--host", choices=("stepmind", "ali", "mac", "local"), default=SELF_HOST,
                         help="target Rex host (default: detected self host)")
     parser.add_argument("--cwd", help="working directory on the target host")
-    parser.add_argument("--name", help="visible window label; required for a new worker")
-    parser.add_argument("--prompt", help="worker prompt (otherwise read stdin)")
+    parser.add_argument("--name", help="visible window label; required for a new worker or standalone session")
+    parser.add_argument("--prompt", help="initial prompt (otherwise read stdin; standalone allows no prompt)")
+    parser.add_argument("--standalone", action="store_true", help="open a top-level interactive harness without monitoring or auto-close")
     parser.add_argument("--harness", choices=("pi", "agy"), default="pi")
     parser.add_argument("--session-id", help="existing harness session ID to resume")
     parser.add_argument("--model", default="", help="model override; default pi=modelproxy/gpt-6.1-sol-coding, agy=gemini-4-neon")
     parser.add_argument("--effort", default="", help="reasoning effort (default: high)")
     parser.add_argument("--rex-session", help="target Rex session ID or label")
+    parser.add_argument("--create-session", action="store_true", help="create a missing --rex-session LABEL (not a session: ID)")
     parser.add_argument("--keep-open", action="store_true", help="keep the visible worker window after completion")
-    parser.add_argument("--attach-window", default="", help="worker window ID to reattach")
-    parser.add_argument("--attach-block", default="", help="worker block ID to reattach")
+    parser.add_argument("--attach-window", help="worker window ID to reattach")
+    parser.add_argument("--attach-block", help="worker block ID to reattach")
     parser.add_argument("--job-id", default="", help="job UUID, also used to recover transcript/state on reattach")
     parser.add_argument("--close-window", help="close this Rex window only")
     parser.add_argument("--answer", help="JSON answer payload for an open pi ask_user_question dialog, or '-' to read stdin")
-    parser.add_argument("--tool-call-id", default="", help="target ask_user_question toolCallId for --answer (auto-resolved if only one is open)")
+    parser.add_argument("--tool-call-id", help="target ask_user_question toolCallId for --answer (auto-resolved if only one is open)")
     parser.add_argument("--no-wait", action="store_true", help="with --answer, return immediately after delivering the answer instead of waiting for completion")
     parser.add_argument("--detach", action="store_true", help="return after launch or answer delivery; monitor settlement in a detached subprocess")
-    parser.add_argument("--on-settle", default="", metavar="SHELL_CMD",
+    parser.add_argument("--on-settle", metavar="SHELL_CMD",
                         help="run a callback after writing the settlement result (defaults to REXIAN_ON_SETTLE with --detach)")
-    parser.add_argument("--callback-context", default="", metavar="TEXT", help="opaque context passed to the result and callback")
-    parser.add_argument("--_result-file", dest="result_file", default="", help=argparse.SUPPRESS)
-    parser.add_argument("--_wait-context", dest="wait_context", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--callback-context", metavar="TEXT", help="opaque context passed to the result and callback")
+    parser.add_argument("--_result-file", dest="result_file", help=argparse.SUPPRESS)
+    parser.add_argument("--_wait-context", dest="wait_context", help=argparse.SUPPRESS)
     parser.add_argument("--read", dest="read_specs", action="append", metavar="PATH[:START-END]")
     parser.add_argument("--exec", dest="exec_cmd", metavar="SHELL_CMD")
     parser.add_argument("--timeout", type=int, help="seconds; default 14400 for workers, 60 for read/exec; 0=unlimited")
@@ -1405,12 +1496,29 @@ def main() -> int:
     parser.add_argument("--raw", action="store_true", help="raw read/exec bytes, without headers")
     parser.add_argument("--json", action="store_true", help="machine-readable result")
     args = parser.parse_args()
+    if os.environ.get("REXIAN_CHILD") == "1":
+        parser.error("nested rexian execution is forbidden inside a rexian worker")
+    if args.create_session and (not args.rex_session or args.rex_session.startswith("session:")):
+        parser.error("--create-session requires --rex-session LABEL, not a session: ID")
+    # None distinguishes omitted options from explicitly supplied empty strings.
+    standalone_options = ("attach_block", "attach_window", "tool_call_id", "on_settle",
+                          "callback_context", "result_file", "wait_context")
+    if args.standalone:
+        if (args.read_specs is not None or args.exec_cmd is not None or args.close_window is not None
+                or args.answer is not None or args.no_wait or args.detach
+                or any(getattr(args, field) is not None for field in standalone_options)):
+            parser.error("--standalone cannot be combined with read, exec, close, attach, answer, monitor, or callback options")
+        if args.prompt is not None and not args.prompt.strip():
+            parser.error("--standalone requires non-empty text when --prompt is supplied")
+        if not args.name and not args.session_id:
+            parser.error("--name is required for a new standalone session")
+    for field in standalone_options:
+        if getattr(args, field) is None:
+            setattr(args, field, "")
     if args.detach and not args.on_settle:
         args.on_settle = os.environ.get("REXIAN_ON_SETTLE", "")
     if args.detach and (args.read_specs or args.exec_cmd is not None or args.close_window or args.no_wait):
         parser.error("--detach cannot be combined with --read, --exec, --close-window, or --no-wait")
-    if os.environ.get("REXIAN_CHILD") == "1":
-        parser.error("nested rexian execution is forbidden inside a rexian worker")
     if args.timeout is not None and args.timeout < 0:
         parser.error("--timeout must be nonnegative")
     if args.max_lines <= 0 or args.max_bytes <= 0:
@@ -1451,6 +1559,8 @@ def main() -> int:
     if args.timeout is None:
         args.timeout = 60 if args.read_specs or args.exec_cmd is not None else 14400
     try:
+        if args.standalone:
+            return handle_standalone(args)
         if args.close_window:
             result = run_lua(args.host, {"mode": "close_window", "host": args.host,
                                         "rex_session": args.rex_session or "", "window_id": args.close_window})

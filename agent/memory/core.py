@@ -24,6 +24,7 @@ ENTRY_TYPES = ("user", "feedback", "project", "reference")
 INDEX_MARKER = "<!-- agent-memory: derived index; do not edit manually -->\n"
 STARTUP_MARKER = "<!-- agent-memory-startup:v2 -->"
 MAX_ENTRIES = 2000
+MAX_BODY_BYTES = 4096
 SECRET_RULES = (
     ("bearer-token", re.compile(r"\bBearer\s+[A-Za-z0-9._/+=-]{12,}", re.I)),
     ("openai-key", re.compile(r"\bsk-[A-Za-z0-9_-]{12,}")),
@@ -191,8 +192,8 @@ def validate_entry(entry: dict) -> None:
         raise MemoryError("invalid updated date") from None
     validate_line(entry.get("description"), "description")
     body = entry.get("body")
-    if not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > 16384:
-        raise MemoryError("invalid body: expected non-blank text up to 16384 UTF-8 bytes")
+    if not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > MAX_BODY_BYTES:
+        raise MemoryError(f"invalid body: expected non-blank text up to {MAX_BODY_BYTES} UTF-8 bytes")
     secret_guard(entry["description"], body)
 
 

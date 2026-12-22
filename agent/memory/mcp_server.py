@@ -40,7 +40,7 @@ TOOLS = [
     tool("memory_write", "Create or update a validated entry and rebuild its index. Creation requires literal null; updates require the exact revision. Sync defaults to true.",
          {"name": NAME, "entry_type": {"type": "string", "enum": list(core.ENTRY_TYPES)},
           "description": {"type": "string", "minLength": 1, "maxLength": 200},
-          "body": {"type": "string", "description": "Non-blank text, at most 16384 UTF-8 bytes; no credentials."},
+          "body": {"type": "string", "description": f"Non-blank text, at most {core.MAX_BODY_BYTES} UTF-8 bytes; no credentials."},
           "expected_revision": dict(REVISION, pattern="^(null|[0-9a-f]{64})$"),
           "sync": {"type": "boolean", "default": True}},
          ["name", "entry_type", "description", "body", "expected_revision"], False),

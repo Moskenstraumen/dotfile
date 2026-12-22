@@ -20,9 +20,9 @@ Use this skill for quick updates to verified operational facts. Use /learn for d
 
 Use memory_list to search metadata and paginate (limit 1..50). Use memory_read for the full body and revision before changing an existing entry. Do not load all bodies at startup. Main sessions receive global and current project indexes; child sessions receive only the current project's index, if it exists.
 
-Use memory_write with scope global or project, name, entry_type (user, feedback, project, or reference), a single-line description of 1..200 characters, and a non-blank body of at most 16384 UTF-8 bytes. For creation, expected_revision must be the literal string "null". For updates, use the exact 64-hex revision returned by memory_read. A revision mismatch is a conflict: read again and reconcile; never automatically retry or force an overwrite.
+Use memory_write with scope global or project, name, entry_type (user, feedback, project, or reference), a single-line description of 1..200 characters, and a non-blank body of at most 4096 UTF-8 bytes. For creation, expected_revision must be the literal string "null". For updates, use the exact 64-hex revision returned by memory_read. A revision mismatch is a conflict: read again and reconcile; never automatically retry or force an overwrite.
 
-Keep each entry focused on one responsibility. Include verified dates, conditions, evidence, and uncertainty in the body. Avoid duplicates and static rules already in AGENTS.md. Never store credentials, private keys, tokens, or sensitive transcript fragments; the engine rejects common secret patterns without echoing the value.
+Keep each entry focused on one responsibility. When approaching the body limit, prune obsolete details or split multi-topic entries into focused single-responsibility files. Include verified dates, conditions, evidence, and uncertainty in the body. Avoid duplicates and static rules already in AGENTS.md. Never store credentials, private keys, tokens, or sensitive transcript fragments; the engine rejects common secret patterns without echoing the value.
 
 Use memory_archive with the exact revision and a concise reason; optionally name a replacement. The engine records the archived description and dates in archive.md, deletes the active file, and rebuilds the index. It also removes empty project scope directories.
 

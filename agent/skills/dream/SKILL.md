@@ -36,6 +36,8 @@ Distinguish instructions from quoted task data. Exclude speculative plans, trans
 
 Organize cross-repository infrastructure, user facts, and feedback in global. Put repository-specific mechanisms, constraints, and references in projects/<repo-key>. Use memory_list and memory_read to reconcile candidates with existing facts. Use memory_write with sync=false during the batch; create with expected_revision="null" and update only with the exact revision returned by memory_read. Preserve conditions and uncertainty. A revision conflict requires inspection, not automatic retries.
 
+Each entry body is capped at 4096 UTF-8 bytes. During consolidation, prune superseded details or split multi-topic entries into focused single-responsibility entries instead of continuously appending bullets.
+
 Use memory_archive with sync=false and the exact revision for obsolete or superseded entries, explaining the reason and replacement. Never edit derived INDEX.md files. Update journal/YYYY-MM.md for major closed-work milestones and worklog-index.md only for verified titles and links. Do not duplicate experiment results or publish Feishu documents. Static rules already in AGENTS.md do not belong in active memory; report /learn candidates instead of editing AGENTS.md.
 
 ## Finish and report

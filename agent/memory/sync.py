@@ -249,8 +249,9 @@ def remote_command(request: dict) -> str:
 def run_remote(host: str, request: dict, timeout: int = 90) -> dict:
     command = remote_command(request)
     try:
-        result = subprocess.run([str(find_rexian()), "--host", host, "--cwd", "/tmp", "--timeout", str(timeout),
-                                 "--max-bytes", str(MAX_SNAPSHOT_BYTES), "--raw", "--exec", command],
+        result = subprocess.run([str(find_rexian()), "exec", "--wait", "--host", host, "--cwd", "/tmp",
+                                 "--timeout", str(timeout), "--max-bytes", str(MAX_SNAPSHOT_BYTES),
+                                 "--raw", command],
                                 capture_output=True, text=True, timeout=timeout + 30, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise core.MemoryError(f"{host} unreachable") from None

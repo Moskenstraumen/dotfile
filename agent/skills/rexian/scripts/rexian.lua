@@ -36,6 +36,7 @@ end
 local function read_screen(bid)
   local result = terminal("format", bid, {
     format = "text", trim = false, unwrap = true, max_bytes = 131072,
+    area = {from = {tag = "active", x = 0, y = 0}},
   })
   if result.content then return result.content end
   if not result.id then return "" end
@@ -237,7 +238,7 @@ if mode == "submit" then
   if not block then error("adopt pre-send rejected: target window is missing", 0) end
   local before = snapshot(block, view)
   local screen = read_screen(bid)
-  before.screen = screen
+  before.screen = screen:sub(-4096)
   local state = before.osc_state
   if before.exited or state == "working" or state == "blocked" or auth_needed(screen)
     or (state == nil and blocked_prompt(screen))
@@ -267,7 +268,7 @@ local function check()
   local state = item.osc_state
   local screen = read_screen(bid)
   if state == "working" or (item.updated_at and item.updated_at ~= baseline.updated_at)
-    or (args.single_turn and os.time() - worker_started >= 3 and screen ~= (baseline.screen or "")) then
+    or (args.single_turn and os.time() - worker_started >= 3 and screen:sub(-4096) ~= (baseline.screen or "")) then
     turn_seen = true
   end
   local needs_auth = (state == "blocked" and item.osc_kind == "auth") or auth_needed(screen)

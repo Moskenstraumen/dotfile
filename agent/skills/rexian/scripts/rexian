@@ -226,10 +226,9 @@ def inspect_pi(req):
         sid = live_sid
         baseline = 0
         baseline_file = ""
-    if live_file:
-        if baseline_file != live_file:
-            baseline = 0
-        baseline_file = live_file
+    if baseline_file and os.path.isfile(baseline_file):
+        matches = [baseline_file]
+    elif live_file:
         matches = [live_file]
     else:
         matches = pi_find_matches(sid)
@@ -426,7 +425,7 @@ def inspect_agy(req):
         except Exception:
             state_data = None
 
-    transcript_path = ""
+    transcript_path = req.get("session_file") or ""
     if isinstance(state_data, dict):
         if state_data.get("conversation_id"):
             sid = str(state_data["conversation_id"])
@@ -732,6 +731,73 @@ elif action == "baseline":
         "baseline_lines": int(info.get("total_lines") or 0),
         **bridge_info,
     })
+elif action == "locate":
+    # Only process-owned files, explicit conversation IDs, and managed job
+    # state qualify. Never choose a recent transcript by mtime or cwd.
+    harness = req["harness"]
+    sid = req.get("session_id") or ""
+    job_id = req.get("job_id") or ""
+    candidates = set()
+    managed = False
+    if harness == "pi" and job_id:
+        bridge = bridge_rpc(pi_bridge_sock_path(job_id), {"op": "status"}, timeout=1.0)
+        if bridge.get("ok"):
+            managed = True
+            sid = bridge.get("sessionId") or sid
+            if bridge.get("sessionFile"):
+                candidates.add(bridge["sessionFile"])
+    if harness == "agy" and job_id:
+        state_path = f"/tmp/rexian-state-{job_id}.json"
+        if os.path.isfile(state_path):
+            managed = True
+            with open(state_path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            sid = state.get("conversation_id") or sid
+            if state.get("transcript_path"):
+                candidates.add(state["transcript_path"])
+    if sid:
+        if harness == "pi":
+            candidates.update(pi_find_matches(sid))
+        else:
+            for root in agy_brain_roots():
+                for suffix in ("transcript.jsonl", ".system_generated/logs/transcript.jsonl"):
+                    candidates.add(os.path.join(root, sid, suffix))
+    pid = req.get("pid")
+    if pid and not candidates:
+        if sys.platform == "darwin":
+            paths = []
+            if shutil.which("lsof"):
+                proc = subprocess.run(["lsof", "-a", "-p", str(pid), "-Fn"],
+                                      capture_output=True, text=True, timeout=5)
+                paths = [line[1:] for line in proc.stdout.splitlines() if line.startswith("n")]
+        else:
+            paths = []
+            for fd in glob.glob(f"/proc/{int(pid)}/fd/*"):
+                try:
+                    paths.append(os.readlink(fd))
+                except OSError:
+                    pass
+        candidates.update(p for p in paths if p.endswith(".jsonl")
+                          and (harness == "pi" or os.path.basename(p) == "transcript.jsonl"))
+    candidates = sorted({os.path.realpath(p) for p in candidates if os.path.isfile(p)})
+    if len(candidates) != 1:
+        emit({"found": False, "managed": managed, "candidates": candidates, "session_id": sid})
+    else:
+        path = candidates[0]
+        if harness == "pi":
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    header = json.loads(next(line for line in fh if line.strip()))
+            except (OSError, ValueError, StopIteration):
+                header = {}
+            if not isinstance(header, dict) or header.get("type") != "session" or not header.get("id"):
+                emit({"found": False, "managed": managed, "candidates": candidates, "session_id": sid})
+                sys.exit(0)
+            sid = header["id"]
+        elif "/brain/" in path:
+            sid = path.split("/brain/", 1)[1].split("/", 1)[0]
+        emit({"found": True, "session_id": sid, "session_file": path,
+              "baseline_lines": len(non_empty_lines(path))})
 elif action == "answer":
     sock_path = pi_bridge_sock_path(req.get("job_id") or "")
     emit(bridge_rpc(sock_path, {"op": "answer", "payload": req.get("payload") or {}}, timeout=10.0))
@@ -791,7 +857,7 @@ def is_local_host(host: str) -> bool:
 
 
 def rex_prefix(host: str, rpc_timeout: int = 25) -> list[str]:
-    timeout_sec = max(25, min(3600, int(rpc_timeout)))
+    timeout_sec = max(25, int(rpc_timeout))
     prefix = [resolve_rex_bin(), "--timeout", f"{timeout_sec}s"]
     return prefix if is_local_host(host) else [*prefix, "-S", host]
 
@@ -845,9 +911,7 @@ def rex_json(host: str, argv: list[str], retries: int = 2, rpc_timeout: int = 25
 
 
 def resolve_rex_session(host: str, selector: str = "", retries: int = 2, rpc_timeout: int = 25,
-                        require_unambiguous: bool = False, create_if_missing: bool = False) -> str:
-    if create_if_missing and (not selector or selector.startswith("session:")):
-        raise ValueError("--create-session requires --rex-session LABEL, not a session: ID")
+                        require_unambiguous: bool = False) -> str:
     listing = rex_json(
         host,
         ["do", "-e", guard_lua_errors(
@@ -860,10 +924,12 @@ def resolve_rex_session(host: str, selector: str = "", retries: int = 2, rpc_tim
     )
     sessions = listing.get("sessions") or []
     if selector:
-        for session in sessions:
-            if selector in (session["session_id"], session.get("label")):
-                return session["session_id"]
-        if not create_if_missing:
+        matches = [s for s in sessions if selector in (s["session_id"], s.get("label"))]
+        if len(matches) == 1:
+            return matches[0]["session_id"]
+        if len(matches) > 1:
+            raise RuntimeError(f"Ambiguous Rex session on {host}: {selector}; candidates: {matches}")
+        if selector.startswith("session:"):
             raise RuntimeError(f"Rex session not found on {host}: {selector}")
         return rex_json(
             host,
@@ -889,7 +955,7 @@ def resolve_rex_session(host: str, selector: str = "", retries: int = 2, rpc_tim
             )
             raise RuntimeError(
                 f"Multiple Rex sessions on {host} and no current session could be determined; "
-                f"pass --rex-session. Available sessions: {available}"
+                f"pass --session. Available sessions: {available}"
             )
         return sessions[0]["session_id"]
     return rex_json(
@@ -908,21 +974,22 @@ def run_lua(host: str, payload: dict, retries: int = 2) -> dict:
     mode = payload.get("mode") or ""
     if mode == "exec_session":
         raw_t = int(payload.get("timeout_sec") or 60)
-        rpc_timeout = min(3600, max(45, raw_t + 15))
+        rpc_timeout = max(45, raw_t + 15)
     elif mode == "wait":
         rpc_timeout = min(300, max(45, int(payload.get("slice_sec") or 180) + 30))
     else:
         rpc_timeout = 45
-    sid = resolve_rex_session(
+    sid = "" if mode in ("ls", "resolve") else resolve_rex_session(
         host, payload.get("rex_session") or "", retries=retries, rpc_timeout=rpc_timeout,
-        require_unambiguous=(mode in ("start", "close_window", "wait")),
+        require_unambiguous=(mode in ("start", "submit", "wait")),
     )
     source = guard_lua_errors(LUA_SCRIPT.read_text(encoding="utf-8"))
     with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as stream:
         json.dump(payload, stream, ensure_ascii=False)
         path = stream.name
     try:
-        return rex_json(host, ["do", "-s", sid, "-e", source, "--args", "@" + path], retries=retries, rpc_timeout=rpc_timeout)
+        scope = ["-s", sid] if sid else []
+        return rex_json(host, ["do", *scope, "-e", source, "--args", "@" + path], retries=retries, rpc_timeout=rpc_timeout)
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -984,15 +1051,14 @@ def parse_read_spec(spec: str) -> dict:
     return {"path": spec, "start": None, "end": None}
 
 
-def command_result(args, retries: int = 2, read_timeout: bool = False) -> dict:
+def command_result(args, retries: int = 0) -> dict:
     if args.exec_cmd is not None:
         request = {"action": "exec", "cmd": args.exec_cmd,
                    "timeout_sec": args.timeout or 0, "max_bytes": args.max_bytes}
     else:
         request = {"action": "read", "specs": [parse_read_spec(s) for s in args.read_specs],
                    "max_lines": args.max_lines, "max_bytes": args.max_bytes, "raw": args.raw}
-        if read_timeout:
-            request["timeout_sec"] = args.timeout
+        request["timeout_sec"] = args.timeout
     return host_probe(args, request, timeout=args.timeout if args.timeout > 0 else 2_147_483_647,
                       retries=retries)
 
@@ -1029,6 +1095,8 @@ def print_command(args, inner: dict) -> int:
                 print(f"[more lines available; read {item['path']}:{item['end'] + 1}-{min(item['total_lines'], item['end'] + args.max_lines)}]")
             if item.get("byte_truncated"):
                 print(f"[truncated at {args.max_bytes} bytes]")
+        if inner.get("error"):
+            print(inner["error"], file=sys.stderr)
     code = int(inner.get("exit_code") or (0 if inner.get("ok") else 1))
     return code if code >= 0 else 128 - code
 
@@ -1043,8 +1111,8 @@ def handle_command(args) -> int:
     child = None
     try:
         command = [sys.executable, str(Path(__file__).resolve()),
-                   "--_command-context", json.dumps(vars(args)),
-                   "--_command-fds", f"{result_write},{decision_read}"]
+                   "_monitor-command", json.dumps(vars(args)),
+                   f"{result_write},{decision_read}"]
         child, log = spawn_monitor(command, args.job_id, pass_fds=(result_write, decision_read))
     finally:
         os.close(result_write)
@@ -1086,7 +1154,7 @@ def monitor_command(args) -> int:
         try:
             # The same monitor owns the Rex RPC throughout the grace window.
             # Never replay a command after an ambiguous transport failure.
-            payload = {"inner": command_result(context, retries=0, read_timeout=True)}
+            payload = {"inner": command_result(context, retries=0)}
         except ProbeTimeoutError as exc:
             payload = {"inner": {"ok": False, "exit_code": 124, "error": str(exc)}}
         except (ValueError, RuntimeError, OSError) as exc:
@@ -1193,11 +1261,10 @@ def handle_standalone(args) -> int:
     if args.prompt is not None:
         prompt = args.prompt
         if not prompt.strip():
-            raise ValueError("--standalone requires non-empty text when --prompt is supplied")
+            raise ValueError("standalone requires non-empty text when --prompt is supplied")
     else:
         prompt = "" if sys.stdin.isatty() else sys.stdin.read()
-    rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True,
-                                  create_if_missing=args.create_session)
+    rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True)
     sid = args.session_id or ""
     baseline = host_probe(args, {"action": "baseline", "harness": args.harness, "session_id": sid},
                           rex_session=rex_sid)
@@ -1346,7 +1413,7 @@ def finish_worker(args, result: dict) -> int:
     code = 0 if result.get("ok") else 1
     if result.get("exit_code") is None:
         result["exit_code"] = code
-    result["window_open"] = bool(result.get("kept_open"))
+    result.setdefault("window_open", bool(result.get("kept_open")))
     if args.callback_context:
         result["callback_context"] = args.callback_context
     if args.result_file or args.on_settle or args.callback_context:
@@ -1389,334 +1456,324 @@ def print_detached(args, result: dict, log: Path) -> int:
     return 0
 
 
-def detach_worker(args, result: dict, wait_context: dict) -> int:
-    result_file = worker_result_file(result["job_id"])
-    command = [sys.executable, str(Path(__file__).resolve()),
-               "--attach-block", result["block_id"], "--job-id", result["job_id"],
-               "--harness", args.harness, "--host", args.host,
-               "--rex-session", result["rex_session_id"], "--cwd", args.cwd,
-               "--timeout", str(args.timeout), "--name", result["label"],
-               "--on-settle", args.on_settle, "--callback-context", args.callback_context,
-               "--_result-file", str(result_file), "--_wait-context", json.dumps(wait_context)]
-    if result["window_id"]:
-        command += ["--attach-window", result["window_id"]]
-    if result["session_id"]:
-        command += ["--session-id", result["session_id"]]
-    if args.keep_open:
-        command.append("--keep-open")
+def detach_worker(args, result: dict, context: dict) -> int:
+    command = [sys.executable, str(Path(__file__).resolve()), "_monitor-worker",
+               json.dumps(vars(args)), json.dumps(result), json.dumps(context)]
     _, log = spawn_monitor(command, result["job_id"])
     return print_detached(args, result, log)
 
 
-def handle_worker(args) -> int:
-    if args.attach_block or args.answer is not None:
-        sid = args.session_id or (args.job_id if args.harness == "pi" else "")
-        job_id = args.job_id or ""
-        label = args.name or f"{args.harness}:attach"
-        baseline = {}
-        started_at = time.time() - 60
-        prompt_sig = ""
-        rex_sid = (resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True,
-                                       create_if_missing=args.create_session)
-                   if args.attach_block else args.rex_session or "")
-        wid, bid = args.attach_window, args.attach_block
+def handle_ls(args) -> int:
+    listing = run_lua(args.host, {"mode": "ls", "host": args.host,
+                                 "selector": args.rex_session or "", "all": args.all})
+    fields = ("host", "rex_session_id", "rex_session_label", "window_id", "window_label",
+              "block_id", "block_label", "harness", "pid", "cwd", "osc_state", "osc_kind",
+              "title", "msg", "updated_at", "exited")
+    listing["items"] = [{field: item.get(field) for field in fields} for item in listing.get("items") or []]
+    if args.json:
+        print(json.dumps(listing, ensure_ascii=False, indent=2))
     else:
-        prompt = args.prompt if args.prompt is not None else sys.stdin.read()
-        if not prompt.strip():
-            raise ValueError("non-empty prompt required via --prompt or stdin")
-        rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True,
-                                      create_if_missing=args.create_session)
-        baseline_request = {"action": "baseline", "harness": args.harness,
-                            "session_id": args.session_id or ""}
-        if args.harness == "pi":
-            baseline_request["bridge_source_b64"] = base64.b64encode(BRIDGE_SCRIPT.read_bytes()).decode("ascii")
-        baseline = host_probe(args, baseline_request, rex_session=rex_sid)
-        if not baseline.get("bin_found"):
-            raise RuntimeError(f"{args.harness} is not installed on {args.host}")
-        if args.session_id and not baseline.get("found"):
-            raise RuntimeError(f"{args.harness} session not found on {args.host}: {args.session_id}")
-        label = args.name or baseline.get("session_name")
-        if not label:
-            if args.session_id:
-                label = f"{Path(args.cwd).name}:{args.session_id[:8]}"
-            else:
-                raise ValueError("--name is required for a new worker")
-        job_id = args.job_id or str(uuid.uuid4())
-        sid = args.session_id or (job_id if args.harness == "pi" else "")
-        started_at = time.time()
-        prompt_sig = prompt.strip().splitlines()[0][:120]
-        started = run_lua(args.host, {
-            "mode": "start", "host": args.host, "rex_session": rex_sid,
-            "cwd": args.cwd, "label": label, "idempotency_key": f"rexian-{job_id}",
-            "command": worker_command(args, prompt, job_id, sid, baseline, label),
-        })
-        rex_sid, wid, bid = started["rex_session_id"], started["window_id"], started["block_id"]
-        print(f"[rexian] started host={args.host} rex_session_id={rex_sid} window_id={wid} block_id={bid} job_id={job_id}", file=sys.stderr, flush=True)
+        for item in listing["items"]:
+            print(f"{item['rex_session_label']} {item['window_label']} {item['block_id']} "
+                  f"harness={item.get('harness') or '-'} pid={item.get('pid') or '-'} "
+                  f"state={item.get('osc_state') or '-'} cwd={item.get('cwd') or '-'}")
+    return 0
 
-    if args.wait_context:
-        context = json.loads(args.wait_context)
-        baseline = context["baseline"]
-        started_at = context["started_at"]
-        prompt_sig = context["prompt_sig"]
-    else:
-        context = {}
-    deadline = time.time() + args.timeout if args.timeout > 0 else None
-    reconnect_attempts = 0
-    request = envelope_request({
-        "action": "inspect", "harness": args.harness, "session_id": sid, "job_id": job_id,
-        "session_file": baseline.get("session_file") or "",
-        "baseline_lines": baseline.get("baseline_lines") or 0,
-        "state_file": f"/tmp/rexian-state-{job_id}.json" if job_id else "",
-        "started_at": started_at, "prompt_sig": prompt_sig, "keep_open": args.keep_open,
+
+def resolve_target(args, target: str) -> dict:
+    return run_lua(args.host, {"mode": "resolve", "host": args.host,
+                              "selector": args.rex_session or "", "target": target})
+
+
+def handle_adopt(args) -> int:
+    target = resolve_target(args, args.target)
+    args.keep_open = True
+    args.harness = args.harness or target.get("harness")
+    if not args.harness:
+        raise ValueError("cannot detect an agy/pi harness; pass --harness")
+    args.cwd = target.get("cwd") or default_cwd(args.host)
+    job_id = args.job_id or str(uuid.uuid4())
+    sid = args.session_id or (args.job_id if args.harness == "pi" else "")
+    baseline = host_probe(args, {"action": "locate", "harness": args.harness,
+                                "session_id": sid, "job_id": args.job_id,
+                                "pid": target.get("pid")},
+                          rex_session=target["rex_session_id"], cwd="/tmp")
+    sid = baseline.get("session_id") or sid
+    transcript = bool(baseline.get("found") or baseline.get("managed"))
+    # Watching a current turn includes its user entry; a submitted next turn
+    # must only inspect entries appended after the pre-send baseline.
+    if args.prompt is None:
+        baseline["baseline_lines"] = 0
+    started_at = time.time()
+    status_baseline = target
+    if args.prompt is not None:
+        status_baseline = run_lua(args.host, {
+            "mode": "submit", "host": args.host, "rex_session": target["rex_session_id"],
+            "window_id": target["window_id"], "block_id": target["block_id"],
+            "prompt": args.prompt,
+        }, retries=0)
+    result = {"host": args.host, "harness": args.harness,
+              "label": target.get("window_label") or target.get("block_label") or "adopt",
+              "session_id": sid, "rex_session_id": target["rex_session_id"],
+              "window_id": target["window_id"], "block_id": target["block_id"],
+              "job_id": job_id, "monitor_source": "transcript" if transcript else "program_status",
+              "kept_open": True, "window_open": True}
+    context = {"baseline": baseline, "started_at": started_at, "prompt_sig": "",
+               "program_only": not transcript, "single_turn": args.prompt is not None,
+               "baseline_status": status_baseline, "turn_seen": False}
+    args.result_file = True
+    return detach_worker(args, result, context) if args.auto_detach else watch_worker(args, result, context)
+
+
+def handle_answer(args) -> int:
+    payload = json.loads(sys.stdin.read() if args.answer == "-" else args.answer)
+    if not isinstance(payload, dict):
+        raise ValueError("answer PAYLOAD must be a JSON object")
+    if args.tool_call_id:
+        payload["toolCallId"] = args.tool_call_id
+    target = resolve_target(args, args.block) if args.block else None
+    rex_sid = target["rex_session_id"] if target else resolve_rex_session(args.host, args.rex_session or "")
+    verdict = host_probe(args, {"action": "answer", "job_id": args.job_id, "payload": payload},
+                         timeout=20, cwd="/tmp", rex_session=rex_sid, retries=0)
+    result = {"host": args.host, "harness": "pi", "label": "answer",
+              "session_id": args.job_id, "rex_session_id": rex_sid,
+              "window_id": target["window_id"] if target else "",
+              "block_id": target["block_id"] if target else "", "job_id": args.job_id,
+              "answer_result": verdict}
+    if not verdict.get("ok") or not target:
+        return finish_worker(args, {**result, "ok": bool(verdict.get("ok")),
+                                   "state": "answered" if verdict.get("ok") else "answer_rejected",
+                                   "kept_open": True,
+                                   "message": verdict.get("reason") or "answer delivered"})
+    args.keep_open = True
+    args.harness = "pi"
+    args.result_file = True
+    context = {"baseline": {}, "started_at": time.time(), "prompt_sig": "",
+               "answered_tool_call_id": str(verdict.get("toolCallId") or ""),
+               "answered_at": time.time()}
+    return detach_worker(args, result, context) if args.auto_detach else watch_worker(args, result, context)
+
+
+def handle_worker(args) -> int:
+    prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+    if not prompt.strip():
+        raise ValueError("non-empty prompt required via --prompt or stdin")
+    rex_sid = resolve_rex_session(args.host, args.rex_session or "", require_unambiguous=True)
+    baseline_request = {"action": "baseline", "harness": args.harness,
+                        "session_id": args.session_id or ""}
+    if args.harness == "pi":
+        baseline_request["bridge_source_b64"] = base64.b64encode(BRIDGE_SCRIPT.read_bytes()).decode("ascii")
+    baseline = host_probe(args, baseline_request, rex_session=rex_sid)
+    if not baseline.get("bin_found"):
+        raise RuntimeError(f"{args.harness} is not installed on {args.host}")
+    if args.session_id and not baseline.get("found"):
+        raise RuntimeError(f"{args.harness} session not found on {args.host}: {args.session_id}")
+    label = args.name or baseline.get("session_name") or f"{Path(args.cwd).name}:{args.session_id[:8]}"
+    job_id = str(uuid.uuid4())
+    sid = args.session_id or (job_id if args.harness == "pi" else "")
+    started_at = time.time()
+    started = run_lua(args.host, {
+        "mode": "start", "host": args.host, "rex_session": rex_sid,
+        "cwd": args.cwd, "label": label, "idempotency_key": f"rexian-{job_id}",
+        "command": worker_command(args, prompt, job_id, sid, baseline, label),
     })
     result = {"host": args.host, "harness": args.harness, "label": label,
-              "session_id": sid, "rex_session_id": rex_sid,
-              "window_id": wid, "block_id": bid, "job_id": job_id}
+              "session_id": sid, "rex_session_id": started["rex_session_id"],
+              "window_id": started["window_id"], "block_id": started["block_id"], "job_id": job_id,
+              "monitor_source": "transcript"}
+    print(f"[rexian] started host={args.host} rex_session_id={result['rex_session_id']} "
+          f"window_id={result['window_id']} block_id={result['block_id']} job_id={job_id}",
+          file=sys.stderr, flush=True)
+    context = {"baseline": baseline, "started_at": started_at,
+               "prompt_sig": prompt.strip().splitlines()[0][:120]}
+    return detach_worker(args, result, context) if args.auto_detach else watch_worker(args, result, context)
+
+
+def watch_worker(args, result: dict, context: dict) -> int:
+    baseline = context["baseline"]
+    started_at = context["started_at"]
+    deadline = started_at + args.timeout if args.timeout > 0 else None
+    request = envelope_request({
+        "action": "inspect", "harness": args.harness, "session_id": result["session_id"],
+        "job_id": result["job_id"], "session_file": baseline.get("session_file") or "",
+        "baseline_lines": baseline.get("baseline_lines") or 0,
+        "state_file": f"/tmp/rexian-state-{result['job_id']}.json",
+        "started_at": started_at, "prompt_sig": context.get("prompt_sig") or "",
+        "keep_open": args.keep_open,
+    })
     answered_tool_call_id = context.get("answered_tool_call_id", "")
     answered_at = context.get("answered_at", 0.0)
-    if args.answer is not None:
-        payload = json.loads(sys.stdin.read() if args.answer == "-" else args.answer)
-        if not isinstance(payload, dict):
-            raise ValueError("--answer must be a JSON object")
-        if args.tool_call_id:
-            payload["toolCallId"] = args.tool_call_id
-        verdict = host_probe(args, {"action": "answer", "job_id": job_id, "payload": payload}, timeout=20, cwd="/tmp")
-        if not verdict.get("ok"):
-            return finish_worker(args, {**result, "ok": False, "state": "answer_rejected", "kept_open": True,
-                                 "answer_result": verdict,
-                                 "message": f"{verdict.get('code') or 'error'}: {verdict.get('reason') or 'answer rejected'}"})
-        if args.no_wait:
-            return finish_worker(args, {**result, "ok": True, "state": "answered", "kept_open": True,
-                                 "answer_result": verdict,
-                                 "message": f"answered tool_call_id={verdict.get('toolCallId') or ''}"})
-        answered_tool_call_id = str(verdict.get("toolCallId") or "")
-        answered_at = time.time()
-    if args.auto_detach:
-        return detach_worker(args, result, {
-            "baseline": baseline, "started_at": started_at, "prompt_sig": prompt_sig,
-            "answered_tool_call_id": answered_tool_call_id, "answered_at": answered_at,
-        })
     while True:
         if deadline is not None and time.time() >= deadline:
             return finish_worker(args, {**result, "ok": False, "state": "timeout", "kept_open": True,
-                                 "message": f"timed out after {args.timeout}s; worker remains open, reattach with these IDs"})
+                                       "message": f"timed out after {args.timeout}s; window remains open"})
         seconds = min(180, max(1, deadline - time.time())) if deadline else 180
         try:
             snap = run_lua(args.host, {
-                "mode": "wait", "host": args.host, "rex_session": rex_sid,
-                "window_id": wid, "block_id": bid, "py_driver": PROBE_SOURCE,
+                "mode": "wait", "host": args.host, "rex_session": result["rex_session_id"],
+                "window_id": result["window_id"], "block_id": result["block_id"], "py_driver": PROBE_SOURCE,
                 "inspect_req_b64": encode_req(request),
                 "settled_marker": f"REXIAN_{request['envelope_token']}_SETTLED",
                 "blocked_marker": f"REXIAN_{request['envelope_token']}_BLOCKED",
                 "slice_sec": seconds, "keep_open": args.keep_open, "started_at": int(started_at),
+                "program_only": context.get("program_only", False),
+                "single_turn": context.get("single_turn", False),
+                "baseline_status": context.get("baseline_status", {}),
+                "turn_seen": context.get("turn_seen", False),
+                "suppress_blocked_until": answered_at + 5 if answered_tool_call_id else 0,
             }, retries=0)
-            reconnect_attempts = 0
-        except Exception as exc:
-            # Reconnect only after transport errors, to the same window. A
-            # deterministic script or probe failure is not a reconnect request.
-            transient = is_transient_connection_error(str(exc))
-            if not transient:
-                return finish_worker(args, {**result, "ok": False, "state": "error", "kept_open": True,
-                                     "message": str(exc)})
-            # Never retry a failed worker or silently launch a replacement.
-            reconnect_attempts += 1
-            delay = min(10, 2 * reconnect_attempts)
-            if deadline:
-                delay = min(delay, max(0, deadline - time.time()))
-            print(f"[rexian] reconnecting to {args.host}: {exc}", file=sys.stderr, flush=True)
-            time.sleep(delay)
-            continue
-        wid = snap.get("window_id") or wid
-        result["window_id"] = wid
+        except (ValueError, RuntimeError, OSError) as exc:
+            return finish_worker(args, {**result, "ok": False, "state": "error", "kept_open": True,
+                                       "message": str(exc)})
+        context["turn_seen"] = snap.get("turn_seen", context.get("turn_seen", False))
+        result["window_id"] = snap.get("window_id") or result["window_id"]
         try:
             info = decode_envelope(snap["probe_raw"], request["envelope_token"]) if snap.get("probe_raw") else {}
         except (ValueError, RuntimeError) as exc:
             return finish_worker(args, {**result, "ok": False, "state": "error",
-                                 "kept_open": not snap.get("closed"), "message": str(exc)})
+                                       "kept_open": not snap.get("closed"), "message": str(exc)})
         if info.get("session_id"):
             result["session_id"] = request["session_id"] = info["session_id"]
         if info.get("session_file"):
-            request["session_file"] = info["session_file"]
-            result["session_file"] = info["session_file"]
-        result.update(reply=info.get("reply") or "", usage=info.get("usage"))
-        # Authentication takes precedence even when the transcript has an error.
+            request["session_file"] = result["session_file"] = info["session_file"]
+        result.update(reply=info.get("reply") or snap.get("osc_msg") or "", usage=info.get("usage"),
+                      osc_state=snap.get("osc_state"), osc_kind=snap.get("osc_kind"),
+                      updated_at=snap.get("osc_updated_at"))
         if snap.get("auth_needed"):
             return finish_worker(args, {**result, "ok": False, "state": "auth_required", "kept_open": True,
-                                 "screen": snap.get("screen"), "message": "authenticate in the existing Rex window, then reattach"})
+                                       "screen": snap.get("screen"), "message": "authenticate in the existing Rex window"})
         if snap.get("state") == "window_closed":
             return finish_worker(args, {**result, "ok": False, "state": "window_closed", "kept_open": False,
-                                 "message": snap.get("message")})
+                                       "window_open": False, "message": snap.get("message")})
         if snap.get("exited"):
             return finish_worker(args, {**result, "ok": False, "state": "exited",
-                                 "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
-                                 "screen": snap.get("screen"),
-                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"})
+                                       "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
+                                       "screen": snap.get("screen"), "message": "program exited before settlement"})
         is_blocked = snap.get("osc_state") == "blocked" or bool(info.get("blocked"))
         if is_blocked and answered_tool_call_id and snap.get("osc_kind") in (None, "", "question"):
             if (not info.get("blocked")
-                    and not any(q.get("tool_call_id") != answered_tool_call_id for q in (info.get("pending_questions") or []))
-                    and time.time() - answered_at < 5.0):
-                time.sleep(0.2)
+                    and not any(q.get("tool_call_id") != answered_tool_call_id for q in info.get("pending_questions") or [])
+                    and time.time() - answered_at < 5):
                 continue
         if not is_blocked:
             answered_tool_call_id = ""
         if is_blocked:
-            pending_questions = info.get("pending_questions") or []
-            blocked_kind = snap.get("osc_kind") or ("question" if pending_questions else "unknown")
-            blocked_message = snap.get("osc_msg") or ""
-            session_hint = ""
-            if result.get("session_id") and result["session_id"] != job_id:
-                session_hint = f" --session-id {result['session_id']}"
-            if info.get("bridge_available") and pending_questions:
-                message = (
-                    f"answer with --answer '<JSON>' --job-id {job_id} --attach-block {bid} "
-                    f"--host {args.host} --rex-session {rex_sid} --harness pi{session_hint}; "
-                    "use --tool-call-id when multiple questionnaires are open, or answer in the Rex window then reattach"
-                )
+            return finish_worker(args, {**result, "ok": False, "state": "blocked", "kept_open": True,
+                                       "blocked_kind": snap.get("osc_kind") or "unknown",
+                                       "blocked_message": snap.get("osc_msg") or "",
+                                       "bridge_available": bool(info.get("bridge_available")),
+                                       "pending_questions": info.get("pending_questions") or [],
+                                       "screen": snap.get("screen"),
+                                       "message": "use rexian answer PAYLOAD --job-id UUID --block TARGET for Pi questions"})
+        if snap.get("osc_state") in ("error", "failed") or info.get("error"):
+            return finish_worker(args, {**result, "ok": False, "state": "error", "kept_open": args.keep_open,
+                                       "screen": snap.get("screen"), "message": info.get("error") or snap.get("osc_msg")})
+        if snap.get("settled"):
+            return finish_worker(args, {**result, "ok": True, "state": "done", "kept_open": args.keep_open,
+                                       "screen": snap.get("screen")})
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    # Hidden monitor entry points carry serialized context, not public flags.
+    if argv is None:
+        argv = sys.argv[1:]
+    if os.environ.get("REXIAN_CHILD") == "1":
+        parser.error("nested rexian execution is forbidden inside a rexian worker")
+    if argv and argv[0] in ("_monitor-worker", "_monitor-command"):
+        internal = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        internal.add_argument("subcommand")
+        internal.add_argument("command_context")
+        internal.add_argument("command_fds")
+        if argv[0] == "_monitor-worker":
+            internal.add_argument("wait_context")
+        return internal.parse_args(argv)
+    subs = parser.add_subparsers(dest="subcommand", required=True)
+    for mode in ("run", "standalone", "ls", "adopt", "exec", "read", "answer"):
+        sub = subs.add_parser(mode, allow_abbrev=False)
+        sub.add_argument("--host", default=SELF_HOST)
+        sub.add_argument("--session", dest="rex_session", help="Rex session ID or label")
+        sub.add_argument("--json", action="store_true")
+        if mode in ("run", "adopt", "exec", "read", "answer"):
+            sub.add_argument("--wait", action="store_true")
+            sub.add_argument("--on-settle", metavar="SHELL_CMD")
+            sub.add_argument("--callback-context", default="", metavar="TEXT")
+            sub.add_argument("--timeout", type=int, default=60 if mode in ("exec", "read") else 14400)
+        if mode in ("run", "standalone", "exec", "read"):
+            sub.add_argument("--cwd")
+            sub.add_argument("--name")
+        if mode in ("run", "standalone"):
+            sub.add_argument("--prompt")
+            sub.add_argument("--harness", choices=("pi", "agy"), default="pi")
+            sub.add_argument("--session-id")
+            sub.add_argument("--model", default="")
+            sub.add_argument("--effort", default="")
+        if mode == "run":
+            sub.add_argument("--keep-open", action="store_true")
+        elif mode == "ls":
+            sub.add_argument("--all", action="store_true")
+        elif mode == "adopt":
+            sub.add_argument("target", metavar="TARGET")
+            sub.add_argument("--prompt")
+            sub.add_argument("--job-id", default="")
+            sub.add_argument("--harness", choices=("pi", "agy"))
+            sub.add_argument("--session-id")
+        elif mode in ("exec", "read"):
+            sub.add_argument("--raw", action="store_true")
+            sub.add_argument("--max-bytes", type=int, default=262144)
+            if mode == "exec":
+                sub.add_argument("exec_cmd", metavar="CMD")
             else:
-                message = "answer the blocking dialog in the existing Rex window, then reattach with these IDs" + session_hint
-            return finish_worker(args, {**result, "ok": False, "state": "blocked", "blocked_kind": blocked_kind,
-                                 "blocked_message": blocked_message, "kept_open": True,
-                                 "bridge_available": bool(info.get("bridge_available")),
-                                 "pending_questions": pending_questions, "screen": snap.get("screen"),
-                                 "message": message})
-        if info.get("settled"):
-            error = info.get("error") or ""
-            return finish_worker(args, {**result, "ok": not error, "state": "error" if error else "done",
-                                 "kept_open": args.keep_open, "message": error or None})
-        if snap.get("osc_state") in ("error", "failed"):
-            return finish_worker(args, {**result, "ok": False, "state": "error",
-                                 "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
-                                 "screen": snap.get("screen"),
-                                 "message": snap.get("osc_msg") or "worker ended before transcript settlement"})
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", choices=("stepmind", "ali", "mac", "local"), default=SELF_HOST,
-                        help="target Rex host (default: detected self host)")
-    parser.add_argument("--cwd", help="working directory on the target host")
-    parser.add_argument("--name", help="visible window label; required for a new worker or standalone session")
-    parser.add_argument("--prompt", help="initial prompt (otherwise read stdin; standalone allows no prompt)")
-    parser.add_argument("--standalone", action="store_true", help="open a top-level interactive harness without monitoring or auto-close")
-    parser.add_argument("--harness", choices=("pi", "agy"), default="pi")
-    parser.add_argument("--session-id", help="existing harness session ID to resume")
-    parser.add_argument("--model", default="", help="model override; default pi=modelproxy/gpt-6.1-sol-coding, agy=gemini-4-neon")
-    parser.add_argument("--effort", default="", help="reasoning effort (default: high)")
-    parser.add_argument("--rex-session", help="target Rex session ID or label")
-    parser.add_argument("--create-session", action="store_true", help="create a missing --rex-session LABEL (not a session: ID)")
-    parser.add_argument("--keep-open", action="store_true", help="keep the visible worker window after completion")
-    parser.add_argument("--attach-window", help="worker window ID to reattach")
-    parser.add_argument("--attach-block", help="worker block ID to reattach")
-    parser.add_argument("--job-id", default="", help="job UUID, also used to recover transcript/state on reattach")
-    parser.add_argument("--close-window", help="close this Rex window only")
-    parser.add_argument("--answer", help="JSON answer payload for an open pi ask_user_question dialog, or '-' to read stdin")
-    parser.add_argument("--tool-call-id", help="target ask_user_question toolCallId for --answer (auto-resolved if only one is open)")
-    parser.add_argument("--no-wait", action="store_true", help="with --answer, return immediately after delivering the answer instead of waiting for completion")
-    parser.add_argument("--wait", action="store_true", help="wait synchronously instead of callback-driven auto-detach")
-    parser.add_argument("--on-settle", metavar="SHELL_CMD",
-                        help="settlement callback; defaults to REXIAN_ON_SETTLE unless --wait is set")
-    parser.add_argument("--callback-context", metavar="TEXT", help="opaque context passed to the result and callback")
-    parser.add_argument("--_result-file", dest="result_file", help=argparse.SUPPRESS)
-    parser.add_argument("--_wait-context", dest="wait_context", help=argparse.SUPPRESS)
-    parser.add_argument("--_command-context", dest="command_context", help=argparse.SUPPRESS)
-    parser.add_argument("--_command-fds", dest="command_fds", help=argparse.SUPPRESS)
-    parser.add_argument("--read", dest="read_specs", action="append", metavar="PATH[:START-END]")
-    parser.add_argument("--exec", dest="exec_cmd", metavar="SHELL_CMD")
-    parser.add_argument("--timeout", type=int, help="seconds; default 14400 for workers, 60 for read/exec; 0=unlimited")
-    parser.add_argument("--max-lines", type=int, default=200)
-    parser.add_argument("--max-bytes", type=int, default=262144)
-    parser.add_argument("--raw", action="store_true", help="raw read/exec bytes, without headers")
-    parser.add_argument("--json", action="store_true", help="machine-readable result")
-    args = parser.parse_args()
-    if args.create_session and (not args.rex_session or args.rex_session.startswith("session:")):
-        parser.error("--create-session requires --rex-session LABEL, not a session: ID")
-    worker_monitor = any(getattr(args, field) is not None for field in ("result_file", "wait_context"))
-    command_monitor = any(getattr(args, field) is not None for field in ("command_context", "command_fds"))
-    internal_monitor = worker_monitor or command_monitor
-    if args.wait and (args.standalone or args.close_window is not None or args.no_wait or internal_monitor):
-        parser.error("--wait cannot be combined with --standalone, --close-window, --no-wait, or internal monitor flags")
-    # None distinguishes omitted options from explicitly supplied empty strings.
-    standalone_options = ("attach_block", "attach_window", "tool_call_id", "on_settle",
-                          "callback_context", "result_file", "wait_context", "command_context", "command_fds")
-    if args.standalone:
-        if (args.read_specs is not None or args.exec_cmd is not None or args.close_window is not None
-                or args.answer is not None or args.no_wait
-                or any(getattr(args, field) is not None for field in standalone_options)):
-            parser.error("--standalone cannot be combined with read, exec, close, attach, answer, monitor, or callback options")
-        if args.prompt is not None and not args.prompt.strip():
-            parser.error("--standalone requires non-empty text when --prompt is supplied")
-        if not args.name and not args.session_id:
-            parser.error("--name is required for a new standalone session")
-    if args.on_settle is None:
-        args.on_settle = (os.environ.get("REXIAN_ON_SETTLE", "")
-                          if not (args.wait or internal_monitor or args.standalone
-                                  or args.close_window is not None or args.no_wait) else "")
-    args.auto_detach = bool(args.on_settle) and not (args.wait or internal_monitor or args.standalone
-                                                   or args.close_window is not None or args.no_wait)
-    for field in standalone_options:
-        if getattr(args, field) is None:
-            setattr(args, field, "")
-    if args.timeout is not None and args.timeout < 0:
-        parser.error("--timeout must be nonnegative")
-    if args.max_lines <= 0 or args.max_bytes <= 0:
-        parser.error("--max-lines and --max-bytes must be positive")
-    if args.tool_call_id and args.answer is None:
-        parser.error("--tool-call-id requires --answer")
-    if args.no_wait and args.answer is None:
-        parser.error("--no-wait requires --answer")
-    if args.answer is not None:
-        if args.read_specs or args.exec_cmd is not None or args.close_window or args.prompt is not None:
-            parser.error("--answer is mutually exclusive with --read, --exec, --close-window, and --prompt")
-        if args.harness != "pi":
-            parser.error("--answer requires --harness pi")
-        if not args.job_id:
-            parser.error("--answer requires --job-id")
-        if not args.attach_block and not args.no_wait:
-            parser.error("--answer requires --attach-block unless --no-wait is set")
-    modes = [bool(args.read_specs), args.exec_cmd is not None, bool(args.close_window), bool(args.attach_block)]
-    if sum(modes) > 1:
-        parser.error("--read, --exec, --close-window, and --attach-block are mutually exclusive")
-    if (args.read_specs or args.exec_cmd is not None or args.close_window or args.attach_block) and args.prompt is not None:
-        parser.error("--prompt is only valid for worker dispatch")
-    if args.attach_window and not args.attach_block:
-        parser.error("--attach-window requires --attach-block")
+                sub.add_argument("read_specs", nargs="+", metavar="PATH[:START-END]")
+                sub.add_argument("--max-lines", type=int, default=200)
+        elif mode == "answer":
+            sub.add_argument("answer", metavar="PAYLOAD")
+            sub.add_argument("--job-id", required=True)
+            sub.add_argument("--block", metavar="TARGET")
+            sub.add_argument("--tool-call-id")
+    args = parser.parse_args(argv)
+    if not args.host.strip():
+        parser.error("--host must be non-empty")
+    if args.subcommand in ("run", "standalone") and not args.name and not args.session_id:
+        parser.error("--name is required unless --session-id is set")
+    if getattr(args, "prompt", None) is not None and not args.prompt.strip():
+        parser.error("--prompt must be non-empty")
+    # Internal implementation defaults are not accepted as CLI flags on other subcommands.
+    defaults = {"wait": False, "on_settle": None, "callback_context": "", "timeout": 14400,
+                "cwd": None, "name": "", "job_id": "", "keep_open": False,
+                "max_bytes": 262144, "max_lines": 200, "exec_cmd": None, "read_specs": None,
+                "result_file": False}
+    for field, value in defaults.items():
+        if not hasattr(args, field):
+            setattr(args, field, value)
+    if args.timeout < 0 or args.max_lines <= 0 or args.max_bytes <= 0:
+        parser.error("--timeout must be nonnegative; limits must be positive")
     if args.job_id:
         try:
             args.job_id = str(uuid.UUID(args.job_id))
         except ValueError:
             parser.error("--job-id must be a UUID")
-    if args.auto_detach and args.attach_block and not args.job_id:
-        parser.error("auto-detach with --attach-block requires --job-id (or use --wait)")
-    if (args.on_settle or args.callback_context) and args.attach_block and not args.job_id:
-        parser.error("callback reattachment requires --job-id")
-    if worker_monitor:
-        if not args.attach_block or not args.job_id:
-            parser.error("internal worker monitor flags require --attach-block and --job-id")
-        if args.result_file != str(worker_result_file(args.job_id)):
-            parser.error("--_result-file must be the job's fixed /tmp Rexian result path")
-    if command_monitor:
-        if (not args.command_context or not args.command_fds or worker_monitor
-                or any(modes) or args.standalone or args.answer is not None or args.prompt is not None):
-            parser.error("internal command monitor requires only --_command-context and --_command-fds")
-    if os.environ.get("REXIAN_CHILD") == "1":
-        parser.error("nested rexian execution is forbidden inside a rexian worker")
+    if args.on_settle is None:
+        args.on_settle = (os.environ.get("REXIAN_ON_SETTLE", "")
+                          if not args.wait and args.subcommand not in ("standalone", "ls") else "")
+    args.auto_detach = bool(args.on_settle) and not args.wait
     args.cwd = args.cwd or default_cwd(args.host)
-    if args.timeout is None:
-        args.timeout = 60 if args.read_specs or args.exec_cmd is not None else 14400
+    return args
+
+
+def main() -> int:
+    args = parse_args()
     try:
-        if args.command_context:
+        if args.subcommand == "_monitor-command":
             return monitor_command(args)
-        if args.standalone:
-            return handle_standalone(args)
-        if args.close_window:
-            result = run_lua(args.host, {"mode": "close_window", "host": args.host,
-                                        "rex_session": args.rex_session or "", "window_id": args.close_window})
-            print(json.dumps(result, indent=2) if args.json else f"closed {result['window_id']}")
-            return 0
-        if args.read_specs or args.exec_cmd is not None:
-            return handle_command(args)
-        return handle_worker(args)
+        if args.subcommand == "_monitor-worker":
+            context = SimpleNamespace(**json.loads(args.command_context))
+            context.result_file = True
+            return watch_worker(context, json.loads(args.command_fds), json.loads(args.wait_context))
+        handlers = {"run": handle_worker, "standalone": handle_standalone, "ls": handle_ls,
+                    "adopt": handle_adopt, "exec": handle_command, "read": handle_command,
+                    "answer": handle_answer}
+        return handlers[args.subcommand](args)
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"[rexian] {exc}", file=sys.stderr)
         return 1

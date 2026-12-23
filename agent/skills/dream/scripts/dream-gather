@@ -493,6 +493,8 @@ def probe_host(host: str, req: dict, timeout_sec: int) -> dict:
     )
     cmd = [
         str(REXIAN_BIN),
+        "exec",
+        "--wait",
         "--host",
         host,
         "--cwd",
@@ -502,7 +504,6 @@ def probe_host(host: str, req: dict, timeout_sec: int) -> dict:
         "--max-bytes",
         "4194304",
         "--raw",
-        "--exec",
         remote_cmd,
     ]
     try:

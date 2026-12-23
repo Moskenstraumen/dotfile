@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import stat
@@ -18,7 +19,10 @@ import textwrap
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
+
+AUTO_DETACH_GRACE_SEC = 5.0
 
 LUA_SCRIPT = Path(__file__).resolve().with_name("rexian.lua")
 BRIDGE_SCRIPT = Path(__file__).resolve().with_name("rexian-ask-user-bridge.ts")
@@ -619,6 +623,14 @@ elif action == "read":
     raw_mode = bool(req.get("raw"))
     items = []
     all_ok = True
+    timeout_sec = int(req.get("timeout_sec") or 0)
+    if timeout_sec:
+        def read_timeout(signum, frame):
+            emit({"ok": False, "exit_code": 124, "items": items,
+                  "error": f"read timed out after {timeout_sec}s"})
+            sys.exit(0)
+        signal.signal(signal.SIGALRM, read_timeout)
+        signal.alarm(timeout_sec)
     for sp in specs:
         rel_or_abs = os.path.expanduser(sp["path"])
         p = os.path.abspath(rel_or_abs)
@@ -677,6 +689,8 @@ elif action == "read":
             "byte_truncated": byte_trunc,
             "content_b64": base64.b64encode(chunk_b).decode("ascii"),
         })
+    if timeout_sec:
+        signal.alarm(0)
     emit({"ok": all_ok, "exit_code": 0 if all_ok else 1, "items": items})
 elif action == "baseline":
     harness = req["harness"]
@@ -931,8 +945,12 @@ def decode_envelope(raw: str, token: str) -> dict:
     return json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
 
 
+class ProbeTimeoutError(RuntimeError):
+    pass
+
+
 def host_probe(args, req: dict, timeout: int = 30, cwd: Optional[str] = None,
-               rex_session: Optional[str] = None) -> dict:
+               rex_session: Optional[str] = None, retries: int = 2) -> dict:
     request = envelope_request(req)
     # JSON and nested base64 expand the requested bytes; leave ample metadata
     # room and never try to decode a partial envelope.
@@ -944,9 +962,10 @@ def host_probe(args, req: dict, timeout: int = 30, cwd: Optional[str] = None,
         "cwd": args.cwd if cwd is None else cwd,
         "timeout_sec": timeout + 5, "max_bytes": envelope_limit,
         "py_driver": PROBE_SOURCE, "req_b64": encode_req(request),
-    })
+    }, retries=retries)
     if not result.get("ok") or result.get("truncated"):
-        raise RuntimeError(f"Rex probe {result.get('state')}, exit={result.get('exit_code')}, truncated={result.get('truncated')}:\n{result.get('raw', '')[-4096:]}")
+        error = ProbeTimeoutError if result.get("state") == "timeout" else RuntimeError
+        raise error(f"Rex probe {result.get('state')}, exit={result.get('exit_code')}, truncated={result.get('truncated')}:\n{result.get('raw', '')[-4096:]}")
     return decode_envelope(result.get("raw") or "", request["envelope_token"])
 
 
@@ -965,14 +984,20 @@ def parse_read_spec(spec: str) -> dict:
     return {"path": spec, "start": None, "end": None}
 
 
-def handle_command(args) -> int:
+def command_result(args, retries: int = 2, read_timeout: bool = False) -> dict:
     if args.exec_cmd is not None:
         request = {"action": "exec", "cmd": args.exec_cmd,
                    "timeout_sec": args.timeout or 0, "max_bytes": args.max_bytes}
     else:
         request = {"action": "read", "specs": [parse_read_spec(s) for s in args.read_specs],
                    "max_lines": args.max_lines, "max_bytes": args.max_bytes, "raw": args.raw}
-    inner = host_probe(args, request, timeout=args.timeout if args.timeout > 0 else 2_147_483_647)
+        if read_timeout:
+            request["timeout_sec"] = args.timeout
+    return host_probe(args, request, timeout=args.timeout if args.timeout > 0 else 2_147_483_647,
+                      retries=retries)
+
+
+def print_command(args, inner: dict) -> int:
     if args.json:
         print(json.dumps(inner, ensure_ascii=False, indent=2))
     elif args.exec_cmd is not None:
@@ -1006,6 +1031,98 @@ def handle_command(args) -> int:
                 print(f"[truncated at {args.max_bytes} bytes]")
     code = int(inner.get("exit_code") or (0 if inner.get("ok") else 1))
     return code if code >= 0 else 128 - code
+
+
+def handle_command(args) -> int:
+    if not args.auto_detach:
+        return print_command(args, command_result(args))
+    args.job_id = args.job_id or str(uuid.uuid4())
+    args.name = args.name or ("exec" if args.exec_cmd is not None else "read")
+    result_read, result_write = os.pipe()
+    decision_read, decision_write = os.pipe()
+    child = None
+    try:
+        command = [sys.executable, str(Path(__file__).resolve()),
+                   "--_command-context", json.dumps(vars(args)),
+                   "--_command-fds", f"{result_write},{decision_read}"]
+        child, log = spawn_monitor(command, args.job_id, pass_fds=(result_write, decision_read))
+    finally:
+        os.close(result_write)
+        os.close(decision_read)
+        if child is None:
+            os.close(result_read)
+            os.close(decision_write)
+    try:
+        deadline = time.monotonic() + AUTO_DETACH_GRACE_SEC
+        data = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([result_read], [], [], remaining)[0]:
+                os.write(decision_write, b"D")
+                return print_detached(args, {
+                    "mode": "exec" if args.exec_cmd is not None else "read",
+                    "host": args.host, "label": args.name, "job_id": args.job_id,
+                }, log)
+            chunk = os.read(result_read, 65536)
+            if chunk:
+                data.extend(chunk)
+                continue
+            # The monitor waits for this decision before doing any callback work.
+            os.write(decision_write, b"S")
+            log.unlink(missing_ok=True)
+            payload = json.loads(data)
+            if "error" in payload:
+                raise RuntimeError(payload["error"])
+            return print_command(args, payload["inner"])
+    finally:
+        os.close(result_read)
+        os.close(decision_write)
+
+
+def monitor_command(args) -> int:
+    context = SimpleNamespace(**json.loads(args.command_context))
+    result_write, decision_read = map(int, args.command_fds.split(","))
+    try:
+        try:
+            # The same monitor owns the Rex RPC throughout the grace window.
+            # Never replay a command after an ambiguous transport failure.
+            payload = {"inner": command_result(context, retries=0, read_timeout=True)}
+        except ProbeTimeoutError as exc:
+            payload = {"inner": {"ok": False, "exit_code": 124, "error": str(exc)}}
+        except (ValueError, RuntimeError, OSError) as exc:
+            payload = {"error": str(exc)}
+        try:
+            with os.fdopen(result_write, "wb") as stream:
+                stream.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        except BrokenPipeError:
+            pass  # The foreground caller has detached and closed its result pipe.
+        if os.read(decision_read, 1) == b"S":
+            return 0
+        inner = payload.get("inner") or {}
+        code = int(inner.get("exit_code") or (0 if inner.get("ok") else 1))
+        code = code if code >= 0 else 128 - code
+        result = {
+            "ok": bool(inner.get("ok")),
+            "state": ("done" if inner.get("ok") else "timeout"
+                      if code == 124 and inner.get("error") else "failed"),
+            "mode": "exec" if context.exec_cmd is not None else "read",
+            "host": context.host, "label": context.name, "name": context.name,
+            "job_id": context.job_id, "exit_code": code,
+            "callback_context": context.callback_context,
+            "message": payload.get("error") or inner.get("error") or "",
+        }
+        if context.exec_cmd is not None:
+            result.update({key: value for key, value in inner.items() if key != "ok" and key != "exit_code"})
+            for key in ("stdout", "stderr"):
+                result[key] = base64.b64decode(inner.get(key + "_b64") or "").decode("utf-8", errors="replace")
+            result["truncated"] = bool(inner.get("truncated"))
+        else:
+            result["files"] = inner.get("items") or []
+        write_worker_result(result)
+        run_settle_callback(context.on_settle, result)
+        return code
+    finally:
+        os.close(decision_read)
 
 
 def worker_command(args, prompt: str, job_id: str, session_id: str, baseline: dict, label: str) -> list[str]:
@@ -1232,17 +1349,48 @@ def finish_worker(args, result: dict) -> int:
     result["window_open"] = bool(result.get("kept_open"))
     if args.callback_context:
         result["callback_context"] = args.callback_context
-    if args.result_file or args.on_settle or args.callback_context or args.detach:
+    if args.result_file or args.on_settle or args.callback_context:
         write_worker_result(result)
     if args.on_settle:
         run_settle_callback(args.on_settle, result)
     return print_worker(result, args.json)
 
 
-def detach_worker(args, result: dict, wait_context: dict) -> int:
+def spawn_monitor(command: list[str], job_id: str, pass_fds: tuple[int, ...] = ()) -> tuple[subprocess.Popen, Path]:
     prune_stale_runtime_files()
+    log = private_runtime_dir("logs") / f"detach-{job_id}.log"
+    fd, temporary = tempfile.mkstemp(prefix=".detach-", dir=log.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            os.replace(temporary, log)
+            child = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=stream, pass_fds=pass_fds)
+    except BaseException:
+        log.unlink(missing_ok=True)
+        raise
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return child, log
+
+
+def print_detached(args, result: dict, log: Path) -> int:
+    launch = {**result, "ok": True, "state": "detached", "name": result["label"],
+              "result_file": str(worker_result_file(result["job_id"])), "detach_log": str(log),
+              "callback_context": args.callback_context}
+    if args.json:
+        print(json.dumps(launch, ensure_ascii=False, indent=2))
+    else:
+        identity = (f"mode={result['mode']}" if "mode" in result else
+                    f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} "
+                    f"block_id={result['block_id']}")
+        print(f"[rexian] detached host={args.host} name={result['label']} {identity} "
+              f"job_id={result['job_id']} result_file={launch['result_file']} detach_log={log}")
+    return 0
+
+
+def detach_worker(args, result: dict, wait_context: dict) -> int:
     result_file = worker_result_file(result["job_id"])
-    log = private_runtime_dir("logs") / f"detach-{result['job_id']}.log"
     command = [sys.executable, str(Path(__file__).resolve()),
                "--attach-block", result["block_id"], "--job-id", result["job_id"],
                "--harness", args.harness, "--host", args.host,
@@ -1256,25 +1404,8 @@ def detach_worker(args, result: dict, wait_context: dict) -> int:
         command += ["--session-id", result["session_id"]]
     if args.keep_open:
         command.append("--keep-open")
-    fd, temporary = tempfile.mkstemp(prefix=".detach-", dir=log.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            os.replace(temporary, log)
-            subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=stream)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    launch = {**result, "ok": True, "state": "detached", "name": result["label"],
-              "result_file": str(result_file), "detach_log": str(log)}
-    if args.json:
-        print(json.dumps(launch, ensure_ascii=False, indent=2))
-    else:
-        print(f"[rexian] detached host={args.host} name={result['label']} "
-              f"rex_session_id={result['rex_session_id']} window_id={result['window_id']} "
-              f"block_id={result['block_id']} job_id={result['job_id']} "
-              f"result_file={result_file} detach_log={log}")
-    return 0
+    _, log = spawn_monitor(command, result["job_id"])
+    return print_detached(args, result, log)
 
 
 def handle_worker(args) -> int:
@@ -1360,7 +1491,7 @@ def handle_worker(args) -> int:
                                  "message": f"answered tool_call_id={verdict.get('toolCallId') or ''}"})
         answered_tool_call_id = str(verdict.get("toolCallId") or "")
         answered_at = time.time()
-    if args.detach:
+    if args.auto_detach:
         return detach_worker(args, result, {
             "baseline": baseline, "started_at": started_at, "prompt_sig": prompt_sig,
             "answered_tool_call_id": answered_tool_call_id, "answered_at": answered_at,
@@ -1482,12 +1613,14 @@ def main() -> int:
     parser.add_argument("--answer", help="JSON answer payload for an open pi ask_user_question dialog, or '-' to read stdin")
     parser.add_argument("--tool-call-id", help="target ask_user_question toolCallId for --answer (auto-resolved if only one is open)")
     parser.add_argument("--no-wait", action="store_true", help="with --answer, return immediately after delivering the answer instead of waiting for completion")
-    parser.add_argument("--detach", action="store_true", help="return after launch or answer delivery; monitor settlement in a detached subprocess")
+    parser.add_argument("--wait", action="store_true", help="wait synchronously instead of callback-driven auto-detach")
     parser.add_argument("--on-settle", metavar="SHELL_CMD",
-                        help="run a callback after writing the settlement result (defaults to REXIAN_ON_SETTLE with --detach)")
+                        help="settlement callback; defaults to REXIAN_ON_SETTLE unless --wait is set")
     parser.add_argument("--callback-context", metavar="TEXT", help="opaque context passed to the result and callback")
     parser.add_argument("--_result-file", dest="result_file", help=argparse.SUPPRESS)
     parser.add_argument("--_wait-context", dest="wait_context", help=argparse.SUPPRESS)
+    parser.add_argument("--_command-context", dest="command_context", help=argparse.SUPPRESS)
+    parser.add_argument("--_command-fds", dest="command_fds", help=argparse.SUPPRESS)
     parser.add_argument("--read", dest="read_specs", action="append", metavar="PATH[:START-END]")
     parser.add_argument("--exec", dest="exec_cmd", metavar="SHELL_CMD")
     parser.add_argument("--timeout", type=int, help="seconds; default 14400 for workers, 60 for read/exec; 0=unlimited")
@@ -1496,29 +1629,34 @@ def main() -> int:
     parser.add_argument("--raw", action="store_true", help="raw read/exec bytes, without headers")
     parser.add_argument("--json", action="store_true", help="machine-readable result")
     args = parser.parse_args()
-    if os.environ.get("REXIAN_CHILD") == "1":
-        parser.error("nested rexian execution is forbidden inside a rexian worker")
     if args.create_session and (not args.rex_session or args.rex_session.startswith("session:")):
         parser.error("--create-session requires --rex-session LABEL, not a session: ID")
+    worker_monitor = any(getattr(args, field) is not None for field in ("result_file", "wait_context"))
+    command_monitor = any(getattr(args, field) is not None for field in ("command_context", "command_fds"))
+    internal_monitor = worker_monitor or command_monitor
+    if args.wait and (args.standalone or args.close_window is not None or args.no_wait or internal_monitor):
+        parser.error("--wait cannot be combined with --standalone, --close-window, --no-wait, or internal monitor flags")
     # None distinguishes omitted options from explicitly supplied empty strings.
     standalone_options = ("attach_block", "attach_window", "tool_call_id", "on_settle",
-                          "callback_context", "result_file", "wait_context")
+                          "callback_context", "result_file", "wait_context", "command_context", "command_fds")
     if args.standalone:
         if (args.read_specs is not None or args.exec_cmd is not None or args.close_window is not None
-                or args.answer is not None or args.no_wait or args.detach
+                or args.answer is not None or args.no_wait
                 or any(getattr(args, field) is not None for field in standalone_options)):
             parser.error("--standalone cannot be combined with read, exec, close, attach, answer, monitor, or callback options")
         if args.prompt is not None and not args.prompt.strip():
             parser.error("--standalone requires non-empty text when --prompt is supplied")
         if not args.name and not args.session_id:
             parser.error("--name is required for a new standalone session")
+    if args.on_settle is None:
+        args.on_settle = (os.environ.get("REXIAN_ON_SETTLE", "")
+                          if not (args.wait or internal_monitor or args.standalone
+                                  or args.close_window is not None or args.no_wait) else "")
+    args.auto_detach = bool(args.on_settle) and not (args.wait or internal_monitor or args.standalone
+                                                   or args.close_window is not None or args.no_wait)
     for field in standalone_options:
         if getattr(args, field) is None:
             setattr(args, field, "")
-    if args.detach and not args.on_settle:
-        args.on_settle = os.environ.get("REXIAN_ON_SETTLE", "")
-    if args.detach and (args.read_specs or args.exec_cmd is not None or args.close_window or args.no_wait):
-        parser.error("--detach cannot be combined with --read, --exec, --close-window, or --no-wait")
     if args.timeout is not None and args.timeout < 0:
         parser.error("--timeout must be nonnegative")
     if args.max_lines <= 0 or args.max_bytes <= 0:
@@ -1548,17 +1686,27 @@ def main() -> int:
             args.job_id = str(uuid.UUID(args.job_id))
         except ValueError:
             parser.error("--job-id must be a UUID")
-    if (args.detach or args.on_settle or args.callback_context) and args.attach_block and not args.job_id:
-        parser.error("detached or callback reattachment requires --job-id")
-    if args.result_file or args.wait_context:
-        if args.detach or not args.attach_block or not args.job_id:
-            parser.error("internal monitor flags require --attach-block and --job-id, without --detach")
+    if args.auto_detach and args.attach_block and not args.job_id:
+        parser.error("auto-detach with --attach-block requires --job-id (or use --wait)")
+    if (args.on_settle or args.callback_context) and args.attach_block and not args.job_id:
+        parser.error("callback reattachment requires --job-id")
+    if worker_monitor:
+        if not args.attach_block or not args.job_id:
+            parser.error("internal worker monitor flags require --attach-block and --job-id")
         if args.result_file != str(worker_result_file(args.job_id)):
             parser.error("--_result-file must be the job's fixed /tmp Rexian result path")
+    if command_monitor:
+        if (not args.command_context or not args.command_fds or worker_monitor
+                or any(modes) or args.standalone or args.answer is not None or args.prompt is not None):
+            parser.error("internal command monitor requires only --_command-context and --_command-fds")
+    if os.environ.get("REXIAN_CHILD") == "1":
+        parser.error("nested rexian execution is forbidden inside a rexian worker")
     args.cwd = args.cwd or default_cwd(args.host)
     if args.timeout is None:
         args.timeout = 60 if args.read_specs or args.exec_cmd is not None else 14400
     try:
+        if args.command_context:
+            return monitor_command(args)
         if args.standalone:
             return handle_standalone(args)
         if args.close_window:

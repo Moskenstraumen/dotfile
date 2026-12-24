@@ -253,7 +253,25 @@ local function find_block()
   end
 end
 
-if mode == "submit" then
+if mode == "presence" then
+  local view = session_call("session.view")
+  local focused = false
+  for _, window in ipairs(view.windows or {}) do
+    if view.active_window_id == wid and window.window_id == wid
+      and window.focused_block_id == bid then focused = true end
+  end
+  local app_attached = false
+  for _, client in ipairs(call("client.list").clients or {}) do
+    if (client.info or {}).kind == "app" and client.connection_state == "connected" then
+      for _, session_id in ipairs(client.session_ids or {}) do
+        if session_id == sid then app_attached = true end
+      end
+    end
+  end
+  return {rex_focused = focused and app_attached}
+end
+
+if mode == "submit" or mode == "preflight" then
   local block, view = find_block()
   if not block then error("adopt pre-send rejected: target window is missing", 0) end
   local before = snapshot(block, view)
@@ -266,9 +284,47 @@ if mode == "submit" then
     error("adopt pre-send rejected: osc_state=" .. tostring(state) .. " exited=" .. tostring(before.exited)
       .. "\nscreen tail:\n" .. screen:sub(-4096), 0)
   end
-  -- One native write; never retry this side effect after a transport failure.
-  terminal("input", bid, {parts = {{paste = assert(args.prompt)}, {key = "enter"}}})
+  if mode == "submit" then
+    -- One native write; never retry this side effect after a transport failure.
+    terminal("input", bid, {parts = {{paste = assert(args.prompt)}, {key = "enter"}}})
+  end
   return before
+end
+
+-- Persistent watching returns on changes, not settlement. Python owns the
+-- durable turn state and callbacks; each reconnect starts from that baseline.
+if mode == "watch" then
+  local started = os.time()
+  local slice_sec = tonumber(args.slice_sec) or 180
+  local baseline = args.baseline_status or {}
+  local function changed_snapshot()
+    local ok, block, view = pcall(find_block)
+    if not ok then
+      if tostring(block):find("code=session_not_found)", 1, true) then block = nil
+      else error(block, 0) end
+    end
+    if not block then
+      return {state = "window_closed", kept_open = true, window_open = false}
+    end
+    local item = snapshot(block, view)
+    item.screen = read_screen(bid):sub(-4096)
+    item.auth_needed = (item.osc_state == "blocked" and item.osc_kind == "auth") or auth_needed(item.screen)
+    item.state = item.exited and "exited" or item.auth_needed and "auth_needed" or item.osc_state or "idle"
+    item.kept_open, item.window_open = true, true
+    if args.snapshot_only or item.exited or item.state ~= baseline.state
+      or item.updated_at ~= baseline.updated_at or item.screen ~= baseline.screen
+      or item.auth_needed ~= baseline.auth_needed then return item end
+  end
+  while true do
+    local item = changed_snapshot()
+    if item then return item end
+    local remaining = slice_sec - (os.time() - started)
+    if remaining <= 0 then return {unchanged = true} end
+    -- Also check every two seconds for window removal and screen-only prompts.
+    rex.wait("block_event", function(e, ctx)
+      return ctx.block_id == bid and (e.name == "child_exited" or e.name == "program_status_changed")
+    end, math.min(2, remaining))
+  end
 end
 if mode ~= "wait" then error("unsupported mode: " .. mode, 0) end
 

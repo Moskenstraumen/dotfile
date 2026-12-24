@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
+import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -18,6 +21,7 @@ import tempfile
 import textwrap
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -975,13 +979,13 @@ def run_lua(host: str, payload: dict, retries: int = 2) -> dict:
     if mode == "exec_session":
         raw_t = int(payload.get("timeout_sec") or 60)
         rpc_timeout = max(45, raw_t + 15)
-    elif mode == "wait":
+    elif mode in ("wait", "watch"):
         rpc_timeout = min(300, max(45, int(payload.get("slice_sec") or 180) + 30))
     else:
         rpc_timeout = 45
     sid = "" if mode in ("ls", "resolve") else resolve_rex_session(
         host, payload.get("rex_session") or "", retries=retries, rpc_timeout=rpc_timeout,
-        require_unambiguous=(mode in ("start", "submit", "wait")),
+        require_unambiguous=(mode in ("start", "submit", "preflight", "watch", "wait")),
     )
     source = guard_lua_errors(LUA_SCRIPT.read_text(encoding="utf-8"))
     with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as stream:
@@ -1401,6 +1405,12 @@ def run_settle_callback(command: str, result: dict) -> None:
                 child.wait()
                 print("[rexian] on-settle callback timed out after 60s", file=sys.stderr)
                 return
+            except BaseException:
+                # Persistent watcher cancellation must not leave a callback's
+                # separate process group running after unadopt.
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                raise
         if code:
             print(f"[rexian] on-settle callback exited {code}", file=sys.stderr)
     except OSError as exc:
@@ -1485,6 +1495,407 @@ def resolve_target(args, target: str) -> dict:
                               "selector": args.rex_session or "", "target": target})
 
 
+def adopted_key(host: str, block_id: str) -> str:
+    return json.dumps([SELF_HOST if is_local_host(host) else host, block_id], separators=(",", ":"))
+
+
+def adopted_directory() -> Path:
+    directory = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "rexian"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError(f"unsafe adopted registry directory: {directory}")
+    directory.chmod(0o700)
+    return directory
+
+
+def save_adopted(directory: Path, entries: dict) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=".adopted-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(entries, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, directory / "adopted.json")
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+@contextmanager
+def adopted_registry():
+    directory = adopted_directory()
+    fd = os.open(directory / "adopted.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("unsafe adopted registry lock")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path = directory / "adopted.json"
+        if path.exists():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("unsafe adopted registry file")
+            path.chmod(0o600)
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(entries, dict):
+                raise ValueError("adopted registry must be an object")
+        else:
+            entries = {}
+        yield entries, directory
+        save_adopted(directory, entries)
+    finally:
+        os.close(fd)
+
+
+def watcher_alive(entry: dict) -> bool:
+    pid = entry.get("watcher_pid")
+    token = entry.get("watcher_token")
+    if not isinstance(pid, int) or pid <= 0 or not token:
+        return False
+    try:
+        os.kill(pid, 0)
+        proc = Path(f"/proc/{pid}")
+        if proc.exists():
+            if proc.stat().st_uid != os.getuid():
+                return False
+            if (proc / "stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+            command = (proc / "cmdline").read_bytes().decode(errors="replace").split("\0")
+        else:
+            result = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                    capture_output=True, text=True, timeout=2)
+            command = result.stdout.split()
+        return "_monitor-adopt" in command and token in command
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def print_adopted_result(args, result: dict) -> int:
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif "items" in result:
+        for item in result["items"]:
+            print(f"{item['host']} {item['label']} {item['block_id']} "
+                  f"watcher={item.get('watcher_pid')} status={item.get('watcher_status', 'stopped')} "
+                  f"state={item.get('last_state')} summary={item.get('last_screen_tail', '')[-240:]!r}")
+    else:
+        print(f"[rexian] {result['state']} host={result['host']} block_id={result['block_id']} "
+              f"watcher_pid={result['watcher_pid']} current_state={result['current_state']} kept_open=True")
+    return 0
+
+
+def selected_host(args, entry: dict) -> bool:
+    return args.host is None or adopted_key(args.host, entry["block_id"]) == adopted_key(entry["host"], entry["block_id"])
+
+
+def handle_adopted(args) -> int:
+    with adopted_registry() as (entries, _):
+        items = []
+        for entry in entries.values():
+            if not selected_host(args, entry):
+                continue
+            alive = watcher_alive(entry)
+            if not alive:
+                entry["watcher_pid"] = None
+            items.append({**entry, "watcher_alive": alive, "watcher_status": "watching" if alive else "stale"})
+    return print_adopted_result(args, {"ok": True, "items": items})
+
+
+def handle_unadopt(args) -> int:
+    with adopted_registry() as (entries, _):
+        selected = [(key, entry) for key, entry in entries.items() if selected_host(args, entry)]
+        if not args.all:
+            matches = [(key, entry) for key, entry in selected if args.target in
+                       (entry["block_id"], entry["window_id"], entry["label"], entry["window_label"])]
+            if not matches:
+                # Native resolution also accepts shortened block IDs and labels.
+                target = resolve_target(SimpleNamespace(host=args.host or SELF_HOST,
+                                                        rex_session=args.rex_session), args.target)
+                matches = [(key, entry) for key, entry in selected if entry["block_id"] == target["block_id"]]
+            if len(matches) != 1:
+                raise ValueError(f"unadopt target is {'ambiguous' if matches else 'not adopted'}: {args.target}")
+            selected = matches
+        removed = []
+        for key, entry in selected:
+            if watcher_alive(entry):
+                # Each watcher has its own process group; terminate its native
+                # RPC too, never the pane's process or the Rex window.
+                try:
+                    os.killpg(entry["watcher_pid"], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            del entries[key]
+            removed.append({**entry, "kept_open": True, "watcher_status": "stopped"})
+    return print_adopted_result(args, {"ok": True, "state": "unadopted", "items": removed, "kept_open": True})
+
+
+MAC_PRESENCE_COMMAND = r'''
+set -eu
+printf '\nREXIAN_CONSOLE\n'
+/usr/sbin/ioreg -n Root -d1 -w0 | /usr/bin/grep '"IOConsoleUsers"'
+printf '\nREXIAN_IDLE\n'
+/usr/sbin/ioreg -c IOHIDSystem -w0 | /usr/bin/grep '"HIDIdleTime"'
+printf '\nREXIAN_FRONT\n'
+asn=$(/usr/bin/lsappinfo front)
+/usr/bin/lsappinfo info -only name "$asn"
+printf '\nREXIAN_END\n'
+'''
+
+
+def parse_mac_presence(output: str, idle_threshold_sec: float) -> dict:
+    console = output.split("REXIAN_CONSOLE", 1)[1].split("REXIAN_IDLE", 1)[0]
+    idle = output.split("REXIAN_IDLE", 1)[1].split("REXIAN_FRONT", 1)[0]
+    front = output.split("REXIAN_FRONT", 1)[1].split("REXIAN_END", 1)[0]
+    if "IOConsoleUsers" not in console:
+        raise ValueError("missing IOConsoleUsers")
+    on_console = re.findall(r'"kCGSSessionOnConsoleKey"\s*=\s*(Yes|No)', console)
+    if not on_console:
+        raise ValueError("missing console session flag")
+    idle_time = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', idle)
+    name = re.search(r'"LSDisplayName"\s*=\s*"([^"\r\n]+)"', front)
+    if not idle_time or not name:
+        raise ValueError("missing HIDIdleTime or LSDisplayName")
+    unlocked = not bool(re.search(r'"(?:k)?CGSSessionScreenIsLocked"\s*=\s*Yes', console))
+    idle_sec = int(idle_time[1]) / 1_000_000_000
+    present = "Yes" in on_console and unlocked and idle_sec < idle_threshold_sec and name[1] == "Rex"
+    return {"present": present, "on_console": "Yes" in on_console, "unlocked": unlocked,
+            "idle_sec": idle_sec, "front_app": name[1]}
+
+
+def mac_presence(host: str, idle_threshold_sec: float) -> dict:
+    deadline = time.monotonic() + 4
+    prefix = [resolve_rex_bin(), "-S", host, "--timeout", "3s"]
+    try:
+        listing = subprocess.run([*prefix, "do", "-e", 'return rex.call("session.list")'],
+                                 capture_output=True, text=True, timeout=deadline - time.monotonic())
+        if listing.returncode:
+            raise ValueError((listing.stderr or listing.stdout).strip())
+        listing_payload = json.loads(listing.stdout)
+        if not isinstance(listing_payload, dict):
+            raise ValueError("invalid presence host session listing")
+        sessions = listing_payload.get("sessions")
+        if not isinstance(sessions, list) or not sessions or not isinstance(sessions[0], dict) or not isinstance(sessions[0].get("session_id"), str):
+            raise ValueError("presence host has no usable Rex session")
+        source = ('local r,e=rex.exec.session({"/bin/sh","-c",' + json.dumps(MAC_PRESENCE_COMMAND)
+                  + '},{timeout=2,max_bytes=131072}); if not r then error(e,0) end; return r')
+        result = subprocess.run([*prefix, "do", "-s", sessions[0]["session_id"], "-e", source],
+                                capture_output=True, text=True, timeout=max(0.001, deadline - time.monotonic()))
+        if result.returncode:
+            raise ValueError((result.stderr or result.stdout).strip())
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict) or not payload.get("ok") or payload.get("truncated") or payload.get("timed_out"):
+            raise ValueError("macOS probe failed or truncated")
+        if not isinstance(payload.get("output"), str):
+            raise ValueError("macOS probe output is not text")
+        return parse_mac_presence(payload["output"], idle_threshold_sec)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as exc:
+        return {"present": False, "reason": "mac_probe_failed", "error": str(exc)}
+
+
+def notification_decision(entry: dict, state: str, origin: str, duration: Optional[float], auth: bool) -> tuple[bool, dict]:
+    presence = {"present": None, "reason": "not_checked"}
+    if origin in ("prompt", "adopted_in_flight") or state in ("blocked", "failed", "error", "exited") or auth:
+        return True, {**presence, "reason": "required_notification"}
+    if state == "window_closed":
+        return False, {**presence, "reason": "window_closed_without_adopted_turn"}
+    if duration is None or duration < entry["notify_min_sec"]:
+        return False, {**presence, "reason": "unknown_duration" if duration is None else "short_human_turn"}
+    try:
+        focus = run_lua(entry["host"], {"mode": "presence", "rex_session": entry["rex_session_id"],
+                        "block_id": entry["block_id"], "window_id": entry["window_id"]}, retries=0)
+        if not isinstance(focus, dict):
+            raise ValueError("invalid Rex focus snapshot")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return True, {"present": False, "reason": "rex_focus_failed", "error": str(exc)}
+    if not focus.get("rex_focused"):
+        return True, {"present": False, "rex_focused": False, "reason": "rex_not_focused"}
+    if not entry["presence_host"]:
+        return False, {"present": True, "rex_focused": True, "reason": "focused_mac_check_disabled"}
+    presence = {**mac_presence(entry["presence_host"], entry["idle_threshold_sec"]), "rex_focused": True}
+    presence.setdefault("reason", "user_present" if presence["present"] else "user_absent")
+    return not presence["present"], presence
+
+
+def adopted_snapshot(entry: dict) -> dict:
+    return {"state": entry["last_state"], "osc_state": entry.get("last_osc_state"),
+            "updated_at": entry.get("last_updated_at"), "screen": entry["last_screen_tail"],
+            "auth_needed": entry.get("last_auth_needed", False)}
+
+
+def update_adopted_snapshot(entry: dict, snap: dict) -> None:
+    screen = snap.get("screen") or ""
+    entry.update(last_state=snap["state"], last_osc_state=snap.get("osc_state"),
+                 last_updated_at=snap.get("updated_at"), last_screen_tail=screen,
+                 last_screen_hash=hashlib.sha256(screen.encode()).hexdigest(),
+                 last_auth_needed=bool(snap.get("auth_needed")))
+
+
+def handle_persistent_adopt(args, target: dict) -> int:
+    host = SELF_HOST if is_local_host(args.host) else args.host
+    key = adopted_key(host, target["block_id"])
+    payload = {"host": host, "rex_session": target["rex_session_id"],
+               "window_id": target["window_id"], "block_id": target["block_id"]}
+    # Fail the prompt gate before registering anything or sending input.
+    if args.prompt is not None:
+        run_lua(host, {**payload, "mode": "preflight"}, retries=0)
+    snap = run_lua(host, {**payload, "mode": "watch", "snapshot_only": True}, retries=0)
+    with adopted_registry() as (entries, directory):
+        entry = entries.get(key)
+        reused = bool(entry and watcher_alive(entry))
+        if not reused:
+            entry = {**target, "host": host, "harness": args.harness,
+                     "label": target.get("window_label") or target.get("block_label") or "adopt",
+                     "adopted_at": time.time(), "pending_prompt": None,
+                     "last_turn_origin": None, "last_turn_duration_sec": None,
+                     "last_notify_decision": {"notify": False, "reason": "baseline"},
+                     "initial_notification_pending": snap["state"] in ("blocked", "failed", "error", "auth_needed", "exited"),
+                     "turn_started_at": None, "turn_origin": None}
+            update_adopted_snapshot(entry, snap)
+            if snap["state"] == "working":
+                entry.update(turn_started_at=time.time(), turn_origin="adopted_in_flight")
+            entries[key] = entry
+        if reused and args.prompt is None and snap["state"] == "working" and not entry.get("pending_prompt"):
+            entry.update(turn_origin="adopted_in_flight",
+                         turn_started_at=entry.get("turn_started_at") or time.time())
+        entry.update(on_settle=args.on_settle, callback_context=args.callback_context,
+                     notify_min_sec=args.notify_min_sec, presence_host=args.presence_host,
+                     idle_threshold_sec=args.idle_threshold_sec)
+        if args.prompt is not None:
+            if entry.get("pending_prompt"):
+                raise ValueError("adopt pre-send rejected: a prompt is already pending")
+            update_adopted_snapshot(entry, snap)
+            entry["pending_prompt"] = {"token": str(uuid.uuid4()), "origin": "prompt",
+                                       "baseline": snap, "started_at": time.time(),
+                                       "callback_context": args.callback_context, "on_settle": args.on_settle}
+        if not reused:
+            token = str(uuid.uuid4())
+            child, log = spawn_monitor([sys.executable, str(Path(__file__).resolve()),
+                                       "_monitor-adopt", key, token], token)
+            entry.update(watcher_pid=child.pid, watcher_token=token, watcher_log=str(log))
+        # Publish the pending token before the atomic input. The watcher cannot
+        # consume it while this lock is held, including very fast prompt turns.
+        save_adopted(directory, entries)
+        if args.prompt is not None:
+            try:
+                run_lua(host, {**payload, "mode": "submit", "prompt": args.prompt}, retries=0)
+            except (OSError, ValueError, RuntimeError) as exc:
+                if "pre-send rejected" in str(exc):
+                    entry["pending_prompt"] = None
+                else:
+                    entry["pending_prompt"]["send_error"] = str(exc)
+                save_adopted(directory, entries)
+                raise
+    result = {**snap, "ok": True, "state": "adopted", "adopted": True, "host": host,
+              "block_id": target["block_id"], "window_id": target["window_id"],
+              "rex_session_id": target["rex_session_id"], "current_state": snap["state"],
+              "snapshot": snap, "watcher_pid": entry["watcher_pid"], "watcher_reused": reused,
+              "watcher_log": entry["watcher_log"], "kept_open": True}
+    return print_adopted_result(args, result)
+
+
+def monitor_adopt(key: str, token: str) -> int:
+    def terminate(signum, frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        while True:
+            with adopted_registry() as (entries, _):
+                entry = entries.get(key)
+                if not entry or entry.get("watcher_token") != token:
+                    return 0
+                entry = dict(entry)
+            pending = entry.get("pending_prompt")
+            baseline = adopted_snapshot(entry)
+            try:
+                snap = run_lua(entry["host"], {"mode": "watch", "host": entry["host"],
+                               "rex_session": entry["rex_session_id"], "block_id": entry["block_id"],
+                               "window_id": entry["window_id"], "slice_sec": 180,
+                               "baseline_status": baseline,
+                               "snapshot_only": entry.get("initial_notification_pending", False)}, retries=0)
+            except (OSError, ValueError, RuntimeError) as exc:
+                if "code=session_not_found)" in str(exc) or "Rex session not found" in str(exc):
+                    snap = {"state": "window_closed", "window_open": False}
+                elif TRANSIENT_CONNECTION_RE.search(str(exc)):
+                    print(f"[rexian] persistent watcher reconnect: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(2)
+                    continue
+                else:
+                    raise
+            if snap.get("unchanged"):
+                continue
+            # Re-read options and pending prompts after the RPC. Duplicate adopts
+            # and prompt submissions may have happened while it was waiting.
+            with adopted_registry() as (entries, _):
+                current = entries.get(key)
+                if not current or current.get("watcher_token") != token:
+                    return 0
+                pending = current.get("pending_prompt")
+                if pending and (not entry.get("pending_prompt") or
+                                pending["token"] != entry["pending_prompt"]["token"]):
+                    continue  # The snapshot predates this submission.
+                previous = adopted_snapshot(current)
+                state = snap["state"]
+                active = current.get("turn_origin")
+                if pending:
+                    active = "prompt"
+                    current.update(turn_origin=active, turn_started_at=pending["started_at"])
+                elif state == "working" and not active:
+                    active = "human"
+                    current.update(turn_origin=active, turn_started_at=time.time())
+                meaningful = (state != previous["state"]
+                              or bool(snap.get("auth_needed")) != previous["auth_needed"])
+                update_adopted_snapshot(current, snap)
+                settled = state in ("done", "idle", "blocked", "failed", "error", "auth_needed", "exited", "window_closed")
+                terminal = state in ("exited", "window_closed")
+                initial_notification = current.pop("initial_notification_pending", False)
+                if not settled or (not active and not meaningful and not terminal and not initial_notification):
+                    continue
+                origin = active or "human"
+                started_at = current.get("turn_started_at")
+                duration = max(0, time.time() - started_at) if started_at is not None else None
+                event_id = str(uuid.uuid4())
+                event_entry = dict(current)
+                current.update(pending_prompt=None, turn_started_at=None, turn_origin=None,
+                               last_turn_origin=origin, last_turn_duration_sec=duration,
+                               last_notify_decision={"notify": None, "reason": "evaluating", "event_id": event_id},
+                               last_event_id=event_id)
+                if terminal:
+                    del entries[key]
+            notify, presence = notification_decision(event_entry, state, origin, duration, bool(snap.get("auth_needed")))
+            decision = {"notify": notify, "reason": presence["reason"], "presence": presence, "event_id": event_id}
+            with adopted_registry() as (entries, _):
+                current = entries.get(key)
+                if not terminal and (not current or current.get("watcher_token") != token):
+                    return 0
+                if current and current.get("last_event_id") == event_id:
+                    current["last_notify_decision"] = decision
+            print(f"[rexian] state={state} origin={origin} duration_sec={duration} "
+                  f"notify={notify} presence={json.dumps(presence)}", file=sys.stderr, flush=True)
+            if notify:
+                identity = {field: event_entry.get(field) for field in
+                            ("host", "harness", "label", "rex_session_id", "rex_session_label",
+                             "window_id", "window_label", "block_id")}
+                result = {**identity, **snap, "ok": state in ("done", "idle"), "state": state,
+                          "adopted": True, "event_id": event_id, "job_id": event_id, "origin": origin,
+                          "duration_sec": duration, "presence": presence, "kept_open": True,
+                          "notification": decision, "window_open": state != "window_closed",
+                          "callback_context": pending["callback_context"] if pending else event_entry["callback_context"]}
+                write_worker_result(result)
+                command = pending["on_settle"] if pending else event_entry["on_settle"]
+                if command:
+                    run_settle_callback(command, result)
+            if terminal:
+                return 0
+    finally:
+        with adopted_registry() as (entries, _):
+            current = entries.get(key)
+            if current and current.get("watcher_token") == token:
+                current["watcher_pid"] = None
+
+
 def handle_adopt(args) -> int:
     target = resolve_target(args, args.target)
     args.keep_open = True
@@ -1492,6 +1903,8 @@ def handle_adopt(args) -> int:
     if not args.harness:
         raise ValueError("cannot detect an agy/pi harness; pass --harness")
     args.cwd = target.get("cwd") or default_cwd(args.host)
+    if args.auto_detach and not args.job_id:
+        return handle_persistent_adopt(args, target)
     job_id = args.job_id or str(uuid.uuid4())
     sid = args.session_id or (args.job_id if args.harness == "pi" else "")
     baseline = host_probe(args, {"action": "locate", "harness": args.harness,
@@ -1680,6 +2093,12 @@ def parse_args(argv=None):
         argv = sys.argv[1:]
     if os.environ.get("REXIAN_CHILD") == "1":
         parser.error("nested rexian execution is forbidden inside a rexian worker")
+    if argv and argv[0] == "_monitor-adopt":
+        internal = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        internal.add_argument("subcommand")
+        internal.add_argument("registry_key")
+        internal.add_argument("watcher_token")
+        return internal.parse_args(argv)
     if argv and argv[0] in ("_monitor-worker", "_monitor-command"):
         internal = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         internal.add_argument("subcommand")
@@ -1689,9 +2108,9 @@ def parse_args(argv=None):
             internal.add_argument("wait_context")
         return internal.parse_args(argv)
     subs = parser.add_subparsers(dest="subcommand", required=True)
-    for mode in ("run", "standalone", "ls", "adopt", "exec", "read", "answer"):
+    for mode in ("run", "standalone", "ls", "adopt", "adopted", "unadopt", "exec", "read", "answer"):
         sub = subs.add_parser(mode, allow_abbrev=False)
-        sub.add_argument("--host", default=SELF_HOST)
+        sub.add_argument("--host", default=None if mode in ("adopted", "unadopt") else SELF_HOST)
         sub.add_argument("--session", dest="rex_session", help="Rex session ID or label")
         sub.add_argument("--json", action="store_true")
         if mode in ("run", "adopt", "exec", "read", "answer"):
@@ -1712,12 +2131,18 @@ def parse_args(argv=None):
             sub.add_argument("--keep-open", action="store_true")
         elif mode == "ls":
             sub.add_argument("--all", action="store_true")
+        elif mode == "unadopt":
+            sub.add_argument("target", nargs="?", metavar="TARGET")
+            sub.add_argument("--all", action="store_true")
         elif mode == "adopt":
             sub.add_argument("target", metavar="TARGET")
             sub.add_argument("--prompt")
             sub.add_argument("--job-id", default="")
             sub.add_argument("--harness", choices=("pi", "agy"))
             sub.add_argument("--session-id")
+            sub.add_argument("--notify-min-sec", type=float, default=os.environ.get("REXIAN_NOTIFY_MIN_SEC", "180"))
+            sub.add_argument("--presence-host", default=os.environ.get("REXIAN_PRESENCE_HOST", "mac"))
+            sub.add_argument("--idle-threshold-sec", type=float, default=os.environ.get("REXIAN_IDLE_THRESHOLD_SEC", "60"))
         elif mode in ("exec", "read"):
             sub.add_argument("--raw", action="store_true")
             sub.add_argument("--max-bytes", type=int, default=262144)
@@ -1732,8 +2157,14 @@ def parse_args(argv=None):
             sub.add_argument("--block", metavar="TARGET")
             sub.add_argument("--tool-call-id")
     args = parser.parse_args(argv)
-    if not args.host.strip():
+    if args.host is not None and not args.host.strip():
         parser.error("--host must be non-empty")
+    if args.subcommand == "unadopt" and (args.all == bool(args.target)):
+        parser.error("unadopt requires either TARGET or --all")
+    if args.subcommand == "adopt":
+        for field in ("notify_min_sec", "idle_threshold_sec"):
+            if not math.isfinite(getattr(args, field)) or getattr(args, field) < 0:
+                parser.error("notification and idle thresholds must be finite and nonnegative")
     if args.subcommand in ("run", "standalone") and not args.name and not args.session_id:
         parser.error("--name is required unless --session-id is set")
     if getattr(args, "prompt", None) is not None and not args.prompt.strip():
@@ -1764,6 +2195,8 @@ def parse_args(argv=None):
 def main() -> int:
     args = parse_args()
     try:
+        if args.subcommand == "_monitor-adopt":
+            return monitor_adopt(args.registry_key, args.watcher_token)
         if args.subcommand == "_monitor-command":
             return monitor_command(args)
         if args.subcommand == "_monitor-worker":
@@ -1772,6 +2205,7 @@ def main() -> int:
             return watch_worker(context, json.loads(args.command_fds), json.loads(args.wait_context))
         handlers = {"run": handle_worker, "standalone": handle_standalone, "ls": handle_ls,
                     "adopt": handle_adopt, "exec": handle_command, "read": handle_command,
+                    "adopted": handle_adopted, "unadopt": handle_unadopt,
                     "answer": handle_answer}
         return handlers[args.subcommand](args)
     except (ValueError, RuntimeError, OSError) as exc:

@@ -25,6 +25,26 @@ local function session_call(method, params)
   return call(method, params)
 end
 
+local function destroy_empty_session()
+  -- close_window already attached this connection. A concurrent worker may
+  -- destroy the session between any of these calls; only that error is harmless.
+  local function cleanup_call(method)
+    local result, err = rex.call(method, {session_id = sid})
+    if err ~= nil then
+      if tostring(err):find("code=session_not_found)", 1, true) then return nil end
+      error(method .. ": " .. tostring(err), 0)
+    end
+    return result
+  end
+  local view = cleanup_call("session.view")
+  if view == nil then return end
+  local listing = cleanup_call("session.list_blocks")
+  if listing == nil then return end
+  if #(view.windows or {}) == 0 and #(listing.blocks or {}) == 0 then
+    cleanup_call("session.destroy")
+  end
+end
+
 local function terminal(method, bid, params)
   params = params or {}
   params.session_id, params.block_id = assert(sid), bid
@@ -292,7 +312,11 @@ local function check()
       osc_state = state, osc_msg = item.msg, osc_kind = item.osc_kind,
       osc_updated_at = item.updated_at, screen = screen, auth_needed = needs_auth,
       kept_open = keep, turn_seen = turn_seen}
-    if not keep then session_call("session.close_window", {window_id = wid}); snap.closed = true end
+    if not keep then
+      session_call("session.close_window", {window_id = wid})
+      snap.closed = true
+      destroy_empty_session()
+    end
     return snap
   end
 end

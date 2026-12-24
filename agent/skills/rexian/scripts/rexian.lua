@@ -311,9 +311,13 @@ if mode == "watch" then
     item.auth_needed = (item.osc_state == "blocked" and item.osc_kind == "auth") or auth_needed(item.screen)
     item.state = item.exited and "exited" or item.auth_needed and "auth_needed" or item.osc_state or "idle"
     item.kept_open, item.window_open = true, true
+    -- Streaming output and working-status refreshes stay inside this RPC.
+    -- Screen-only detection is reserved for a pending prompt on a settled pane.
+    local status_changed = item.state ~= "working" and item.updated_at ~= baseline.updated_at
+    local screen_changed = args.watch_screen == true and baseline.state ~= "working"
+      and item.screen ~= baseline.screen
     if args.snapshot_only or item.exited or item.state ~= baseline.state
-      or item.updated_at ~= baseline.updated_at or item.screen ~= baseline.screen
-      or item.auth_needed ~= baseline.auth_needed then return item end
+      or item.auth_needed ~= baseline.auth_needed or status_changed or screen_changed then return item end
   end
   while true do
     local item = changed_snapshot()

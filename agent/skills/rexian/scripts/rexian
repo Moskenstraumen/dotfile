@@ -1667,7 +1667,9 @@ def parse_mac_presence(output: str, idle_threshold_sec: float) -> dict:
 
 def mac_presence(host: str, idle_threshold_sec: float) -> dict:
     deadline = time.monotonic() + 4
-    prefix = [resolve_rex_bin(), "-S", host, "--timeout", "3s"]
+    prefix = [resolve_rex_bin(), "--timeout", "3s"]
+    if not is_local_host(host):
+        prefix += ["-S", host]
     try:
         listing = subprocess.run([*prefix, "do", "-e", 'return rex.call("session.list")'],
                                  capture_output=True, text=True, timeout=deadline - time.monotonic())
@@ -1814,6 +1816,7 @@ def monitor_adopt(key: str, token: str) -> int:
                                "rex_session": entry["rex_session_id"], "block_id": entry["block_id"],
                                "window_id": entry["window_id"], "slice_sec": 180,
                                "baseline_status": baseline,
+                               "watch_screen": bool(pending) and baseline.get("state") != "working",
                                "snapshot_only": entry.get("initial_notification_pending", False)}, retries=0)
             except (OSError, ValueError, RuntimeError) as exc:
                 if "code=session_not_found)" in str(exc) or "Rex session not found" in str(exc):

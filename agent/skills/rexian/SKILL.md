@@ -7,7 +7,7 @@ description: Read files, run shell checks, list/adopt live Rex windows, and dele
 Use `scripts/rexian`: `~/.gemini/config/skills/rexian/scripts/rexian` for agy or `~/.pi/agent/skills/rexian/scripts/rexian` for pi. Requires Python 3 and Rex; target hosts need Python 3, zsh, and the selected authenticated harness.
 
 ## Subcommands and shared flags
-Subcommands: `run`, `standalone`, `ls`, `adopt`, `exec`, `read`, `answer`.
+Subcommands: `run`, `standalone`, `ls`, `adopt`, `adopted`, `unadopt`, `exec`, `read`, `answer`.
 - Direct in main `agy`: local read-only checks, worklog and memory updates, post-review merges and cleanup, and trivial few-line edits needing no worktree or verification loop.
 - Shared flags on every subcommand: `--host HOST` (any non-empty Rex host label; defaults to `REXIAN_SELF_HOST`, otherwise Darwin → `mac`, CPFS workspace → `ali`, `/data/projects` → `stepmind`, otherwise `local`; self-host/`local` use local Rex and others use `rex -S HOST`), `--session ID_OR_LABEL` (missing non-`session:` labels auto-create via `session.create`; explicit missing `session:` IDs fail fast), and `--json`.
 - Async/callback flags on `run`, `adopt`, `exec`, `read`, `answer`: `--wait`, `--on-settle SHELL_CMD` (defaults to `REXIAN_ON_SETTLE` unless `--wait` is set; `--on-settle ''` disables inheritance), `--callback-context TEXT`, and `--timeout SEC` (defaults to `14400` for `run`/`adopt`/`answer`, `60` for `exec`/`read`; `0` is unlimited).
@@ -40,17 +40,23 @@ scripts/rexian standalone --host mac --harness agy --session-id UUID --prompt 'C
 ```
 - Opens an independent top-level `pi` or `agy` window and returns immediately (`state: "standalone"`, `kept_open: true`, `window_open: true`). Clears `REXIAN_*` and `ANTIGRAVITY_*`, installs no `REXIAN_CHILD=1`, bridge, monitor, or auto-close, and accepts no callback/`--wait`/`--timeout` flags.
 
-## Live window discovery and adoption (`ls`, `adopt`)
+## Live window discovery and adoption (`ls`, `adopt`, `adopted`, `unadopt`)
 ```sh
 scripts/rexian ls --host stepmind --json
 scripts/rexian adopt --host stepmind block:01a2...
 scripts/rexian adopt --host stepmind pa-studio-agy --prompt 'Summarize current status.'
 scripts/rexian adopt --host stepmind block:01a2... --job-id UUID
+scripts/rexian adopted --json
+scripts/rexian unadopt --host stepmind block:01a2...
 ```
 - `ls`: queries native `session.list`, `session.view`, `session.list_blocks`, `process`, `program_status`, and `pwd`. By default lists live `agy`/`pi` agent blocks across all sessions (or `--session`); pass `--all` to include non-agent blocks.
-- `adopt TARGET`: resolves a `block:...` ID or window/block label via native `target.resolve` / `session.list_blocks`, ALWAYS keeps the window open (`kept_open: true`), and unifies managed-worker reattach (`--job-id`) with single-turn live top-level window takeover.
-- Without `--prompt`: watches the current turn to settlement/blocked/exit (`monitor_source: "transcript"` when uniquely bound, otherwise `"program_status"`).
-- With `--prompt TEXT`: enforces a pre-send gate (rejecting `exited`, `working`, `blocked`, auth prompts, or unset-state blocking prompts with zero input sent), submits atomically in one `com.superlogical.terminal.input` call (`paste` + `enter`), tracks a fresh single-turn baseline so stale `done` states do not settle early, and monitors that one turn to completion.
+- `adopt TARGET`: resolves a `block:...` ID or window/block label via native `target.resolve` / `session.list_blocks` and ALWAYS keeps the window open (`kept_open: true`).
+  - Default async mode (when `--on-settle` / `REXIAN_ON_SETTLE` is non-empty and `--wait` / `--job-id` are unset): registers `(host, block_id)` in `${XDG_STATE_HOME:-$HOME/.local/state}/rexian/adopted.json` (idempotent; reuses a single live persistent watcher) and stays attached across turns via native `block_event` until `unadopt`, process exit, or window close. Adopting an already-settled pane records its current baseline and returns immediately without firing a redundant callback; adopting a currently-`working` pane marks the in-flight turn so its settlement notifies.
+  - Proactive notification filter on persistent watchers: `adopt --prompt` turns, adopted in-flight turns, `blocked`, `failed`/`error`, `auth_needed`, and `exited` always invoke `on_settle`. Human-driven `done`/`idle` turns shorter than `--notify-min-sec` (`REXIAN_NOTIFY_MIN_SEC`, default `180`s) silently refresh the registry without callbacks; longer human turns check Rex native app attachment/focus plus a bounded read-only macOS probe on `--presence-host` (`REXIAN_PRESENCE_HOST`, default `mac`; empty disables) requiring unlocked console, `HIDIdleTime < --idle-threshold-sec` (`REXIAN_IDLE_THRESHOLD_SEC`, default `60`s), and frontmost `Rex` (fail-open on probe errors).
+  - With `--prompt TEXT`: enforces the pre-send gate (rejecting `exited`, `working`, `blocked`, auth prompts, pending prompts, or unset-state blocking prompts with zero input sent), submits atomically in one `com.superlogical.terminal.input` call (`paste` + `enter`), and monitors the fresh turn.
+  - With `--wait` or `--job-id`: runs single-turn synchronous takeover or managed-worker reattach.
+- `adopted`: lists adopted panes with live watcher status, latest state, and screen summary.
+- `unadopt [TARGET | --all]`: stops persistent watcher(s) and removes registry entries while leaving target Rex windows open.
 
 ## Auto-detach and settlement callbacks
 - When `--on-settle` (or inherited `REXIAN_ON_SETTLE`) is non-empty and `--wait` is not set:

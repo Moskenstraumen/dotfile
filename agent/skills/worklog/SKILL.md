@@ -18,7 +18,7 @@ description: >-
    - 禁止把实验报告或草稿写入本地或远端磁盘（CLI 瞬时临时 PNG 与载荷须在当次操作完成后立即删除；正常训练日志、数据与 checkpoint 不受此限）。
 2. **定位目标文档**
    - 查阅 `stepmind` 的 `~/.agent/memory/worklog-index.md`，缺失时用 `lark-cli wiki +node-list --as bot` 枚举 Research 根节点 `JUDDwn3a1iwiXSkp9LMcL9Ysned`。每个 task setting 仅维护一篇长期文档（跨分区、跨队列、跨日期复用，相关记录用链接关联），标题直接用 task setting 名称，不带日期、方法或 run ID。
-   - 仅在枚举确认目标 task setting 不存在时新建文档，并同步回填 `~/.agent/memory/worklog-index.md`。
+   - 仅在枚举确认目标 task setting 不存在时，在对应方向（`Algo`、`Data`、`Eval` 或 `Infra`）的 `Exp Log` 节点下新建文档，并同步回填 `~/.agent/memory/worklog-index.md`。
 3. **涉及训练时先出图**
    - 本次包含训练且存在 TensorBoard 事件目录时，先在 `ali` 运行 [scripts/plot_dynamics.py](./scripts/plot_dynamics.py) 生成对齐 TensorBoard 置顶指标的 PNG 与标量摘要（见第 4 节）。
 4. **局部读取目标文档**

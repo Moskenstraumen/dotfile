@@ -816,7 +816,11 @@ elif action == "inspect":
 PROBE_SOURCE = textwrap.dedent(HOST_PROBE_PY).strip()
 
 
-HARNESS_DEFAULTS = {
+STANDALONE_DEFAULTS = {
+    "pi": ("modelproxy/gpt-6.1-sol-coding", "xhigh"),
+    "agy": ("gemini-4-neon", "xhigh"),
+}
+WORKER_DEFAULTS = {
     "pi": ("modelproxy/gpt-6.1-sol-coding", "high"),
     "agy": ("gemini-4-neon", "high"),
 }
@@ -1214,8 +1218,8 @@ def worker_command(args, prompt: str, job_id: str, session_id: str, baseline: di
         boot += 'export AGY_CLI_DISABLE_AUTO_UPDATE=true GODEBUG=http2client=0; cd -- "$1" && shift 3 && exec "$@"'
     command = ["zsh", "-lc", boot, "rexian-" + args.harness, args.cwd, job_id,
                f"/tmp/rexian-state-{job_id}.json", baseline["bin_path"]]
-    model = args.model or HARNESS_DEFAULTS[args.harness][0]
-    effort = args.effort or HARNESS_DEFAULTS[args.harness][1]
+    model = args.model or WORKER_DEFAULTS[args.harness][0]
+    effort = args.effort or WORKER_DEFAULTS[args.harness][1]
     if args.harness == "pi":
         command += ["--session", baseline["session_file"]] if baseline.get("session_file") else ["--session-id", session_id]
         command += ["--name", label, "--model", model, "--thinking", effort]
@@ -1241,8 +1245,8 @@ def standalone_command(args, prompt: str, session_id: str, baseline: dict, label
         boot += 'export AGY_CLI_DISABLE_AUTO_UPDATE=true GODEBUG=http2client=0; '
     boot += 'cd -- "$1" && shift 1 && exec "$@"'
     command = ["zsh", "-lc", boot, "rexian-" + args.harness, args.cwd, baseline["bin_path"]]
-    model = args.model or HARNESS_DEFAULTS[args.harness][0]
-    effort = args.effort or HARNESS_DEFAULTS[args.harness][1]
+    model = args.model or STANDALONE_DEFAULTS[args.harness][0]
+    effort = args.effort or STANDALONE_DEFAULTS[args.harness][1]
     if args.harness == "agy":
         command += ["--dangerously-skip-permissions"]
         if session_id:
@@ -1290,8 +1294,8 @@ def handle_standalone(args) -> int:
     result = {
         "ok": True, "state": "standalone", "host": args.host, "harness": args.harness,
         "label": label, "name": label, "cwd": args.cwd,
-        "model": args.model or HARNESS_DEFAULTS[args.harness][0],
-        "effort": args.effort or HARNESS_DEFAULTS[args.harness][1], "session_id": sid,
+        "model": args.model or STANDALONE_DEFAULTS[args.harness][0],
+        "effort": args.effort or STANDALONE_DEFAULTS[args.harness][1], "session_id": sid,
         "rex_session_id": started["rex_session_id"], "window_id": started["window_id"],
         "block_id": started["block_id"], "kept_open": True, "window_open": True,
     }

@@ -254,12 +254,6 @@ local function find_block()
 end
 
 if mode == "presence" then
-  local view = session_call("session.view")
-  local focused = false
-  for _, window in ipairs(view.windows or {}) do
-    if view.active_window_id == wid and window.window_id == wid
-      and window.focused_block_id == bid then focused = true end
-  end
   local app_attached = false
   for _, client in ipairs(call("client.list").clients or {}) do
     if (client.info or {}).kind == "app" and client.connection_state == "connected" then
@@ -268,7 +262,7 @@ if mode == "presence" then
       end
     end
   end
-  return {rex_focused = focused and app_attached}
+  return {app_attached = app_attached}
 end
 
 if mode == "submit" or mode == "preflight" then

@@ -1642,31 +1642,26 @@ printf '\nREXIAN_CONSOLE\n'
 /usr/sbin/ioreg -n Root -d1 -w0 | /usr/bin/grep '"IOConsoleUsers"'
 printf '\nREXIAN_IDLE\n'
 /usr/sbin/ioreg -c IOHIDSystem -w0 | /usr/bin/grep '"HIDIdleTime"'
-printf '\nREXIAN_FRONT\n'
-asn=$(/usr/bin/lsappinfo front)
-/usr/bin/lsappinfo info -only name "$asn"
 printf '\nREXIAN_END\n'
 '''
 
 
 def parse_mac_presence(output: str, idle_threshold_sec: float) -> dict:
     console = output.split("REXIAN_CONSOLE", 1)[1].split("REXIAN_IDLE", 1)[0]
-    idle = output.split("REXIAN_IDLE", 1)[1].split("REXIAN_FRONT", 1)[0]
-    front = output.split("REXIAN_FRONT", 1)[1].split("REXIAN_END", 1)[0]
+    idle = output.split("REXIAN_IDLE", 1)[1].split("REXIAN_END", 1)[0]
     if "IOConsoleUsers" not in console:
         raise ValueError("missing IOConsoleUsers")
     on_console = re.findall(r'"kCGSSessionOnConsoleKey"\s*=\s*(Yes|No)', console)
     if not on_console:
         raise ValueError("missing console session flag")
     idle_time = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', idle)
-    name = re.search(r'"LSDisplayName"\s*=\s*"([^"\r\n]+)"', front)
-    if not idle_time or not name:
-        raise ValueError("missing HIDIdleTime or LSDisplayName")
+    if not idle_time:
+        raise ValueError("missing HIDIdleTime")
     unlocked = not bool(re.search(r'"(?:k)?CGSSessionScreenIsLocked"\s*=\s*Yes', console))
     idle_sec = int(idle_time[1]) / 1_000_000_000
-    present = "Yes" in on_console and unlocked and idle_sec < idle_threshold_sec and name[1] == "Rex"
+    present = "Yes" in on_console and unlocked and idle_sec < idle_threshold_sec
     return {"present": present, "on_console": "Yes" in on_console, "unlocked": unlocked,
-            "idle_sec": idle_sec, "front_app": name[1]}
+            "idle_sec": idle_sec}
 
 
 def mac_presence(host: str, idle_threshold_sec: float) -> dict:
@@ -1703,24 +1698,29 @@ def mac_presence(host: str, idle_threshold_sec: float) -> dict:
 
 def notification_decision(entry: dict, state: str, origin: str, duration: Optional[float], auth: bool) -> tuple[bool, dict]:
     presence = {"present": None, "reason": "not_checked"}
-    if origin in ("prompt", "adopted_in_flight") or state in ("blocked", "failed", "error", "exited") or auth:
-        return True, {**presence, "reason": "required_notification"}
-    if state == "window_closed":
+    if state == "window_closed" and origin not in ("prompt", "adopted_in_flight"):
         return False, {**presence, "reason": "window_closed_without_adopted_turn"}
-    if duration is None or duration < entry["notify_min_sec"]:
+    if (origin == "human" and state in ("done", "idle") and not auth
+            and (duration is None or duration < entry["notify_min_sec"])):
         return False, {**presence, "reason": "unknown_duration" if duration is None else "short_human_turn"}
     try:
-        focus = run_lua(entry["host"], {"mode": "presence", "rex_session": entry["rex_session_id"],
-                        "block_id": entry["block_id"], "window_id": entry["window_id"]}, retries=0)
-        if not isinstance(focus, dict):
-            raise ValueError("invalid Rex focus snapshot")
-    except (OSError, ValueError, RuntimeError) as exc:
-        return True, {"present": False, "reason": "rex_focus_failed", "error": str(exc)}
-    if not focus.get("rex_focused"):
-        return True, {"present": False, "rex_focused": False, "reason": "rex_not_focused"}
+        app = run_lua(entry["host"], {"mode": "presence", "rex_session": entry["rex_session_id"],
+                      "block_id": entry["block_id"], "window_id": entry["window_id"]}, retries=0)
+        if not isinstance(app, dict) or not isinstance(app.get("app_attached"), bool):
+            raise ValueError("invalid Rex app presence snapshot")
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return True, {"present": False, "reason": "rex_presence_failed", "error": str(exc)}
+    if not app["app_attached"]:
+        return True, {"present": False, "app_attached": False, "reason": "rex_app_offline"}
     if not entry["presence_host"]:
-        return False, {"present": True, "rex_focused": True, "reason": "focused_mac_check_disabled"}
-    presence = {**mac_presence(entry["presence_host"], entry["idle_threshold_sec"]), "rex_focused": True}
+        return False, {"present": True, "app_attached": True, "reason": "rex_app_online_mac_check_disabled"}
+    try:
+        presence = mac_presence(entry["presence_host"], entry["idle_threshold_sec"])
+        if not isinstance(presence, dict) or not isinstance(presence.get("present"), bool):
+            raise ValueError("invalid macOS presence snapshot")
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        presence = {"present": False, "reason": "mac_probe_failed", "error": str(exc)}
+    presence = {**presence, "app_attached": True}
     presence.setdefault("reason", "user_present" if presence["present"] else "user_absent")
     return not presence["present"], presence
 

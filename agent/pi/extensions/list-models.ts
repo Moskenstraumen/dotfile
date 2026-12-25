@@ -2,11 +2,14 @@
 // Lists come from GET <root>/v1/models, authenticated with that provider's auth.json API key.
 // No models.json entry is required. If present, pi composes models.json ABOVE the native
 // provider: hand-tuned models replace discovered entries with the same id.
-// Add a gateway by setting its id, name, root, emptyApiRule, sessionAffinity, and optional headers below.
+// Add a gateway by setting its id, name, root, emptyApiRule, forceOpenAIResponses,
+// sessionAffinity, and optional headers below.
 // Provider headers apply to discovery and every streamed request (including restored snapshots).
 //
 // Per discovered id (support_apis from the gateway):
 //   claude* with claude_native  -> anthropic-messages   baseUrl <root>              (/v1/messages)
+//   OpenAI on forceOpenAIResponses gateways -> openai-responses (verified gateway support)
+//   Other gateways retain chat-only legacy OpenAI deployments on openai-completions.
 //   responses                   -> openai-responses     baseUrl <root>/v1           (/v1/responses)
 //   chat                        -> openai-completions   baseUrl <root>/v1           (/v1/chat/completions)
 //   generate_content only       -> google-generative-ai baseUrl <root>/gemini/v1beta
@@ -54,6 +57,7 @@ type ProviderConfig = {
 	name: string;
 	root: string;
 	emptyApiRule: "skip" | "gpt-responses-otherwise-chat";
+	forceOpenAIResponses: boolean;
 	sessionAffinity: boolean;
 	headers?: Record<string, string>;
 };
@@ -64,6 +68,8 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "ModelProxy",
 		root: "https://mp.z01.normandyfunc.com",
 		emptyApiRule: "skip",
+		// ModelProxy rejects Responses for chat-only legacy OpenAI deployments.
+		forceOpenAIResponses: false,
 		sessionAffinity: true,
 	},
 	{
@@ -71,6 +77,8 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "StepX AI GW",
 		root: "https://i-ai-gw.stepx.com",
 		emptyApiRule: "gpt-responses-otherwise-chat",
+		// This gateway accepts Responses even when discovery advertises only chat.
+		forceOpenAIResponses: true,
 		sessionAffinity: true,
 	},
 	{
@@ -78,6 +86,7 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "StepCode",
 		root: "https://mp.z01.normandyfunc.com",
 		emptyApiRule: "skip",
+		forceOpenAIResponses: false,
 		// Same gateway/session routing as modelproxy; Responses keeps its existing affinity.
 		sessionAffinity: true,
 		headers: { "User-Agent": "stepcode/v1.2.90" },
@@ -205,9 +214,14 @@ function findIn(index: Map<string, CatalogEntry[]>, id: string, api: ApiId): Cat
 	return undefined;
 }
 
+function isOpenAIModel(id: string): boolean {
+	return candidateKeys(id).some((key) => /^(?:gpt-(?!oss(?:-|$))|o\d+(?:-|$)|codex(?:-|$))/.test(key));
+}
+
 function chooseApi(config: ProviderConfig, id: string, apis: Set<string>): ApiId | undefined {
 	if (SKIP_ID.test(id)) return undefined;
 	if (apis.has("image_gen") || apis.has("image_edit")) return undefined;
+	if (config.forceOpenAIResponses && isOpenAIModel(id)) return "openai-responses";
 	const isClaude = /^claude/i.test(id);
 	if (isClaude && (apis.has("claude_native") || apis.size === 0)) return "anthropic-messages";
 	if (apis.has("responses")) return "openai-responses";
@@ -336,23 +350,31 @@ function dispatch(config: ProviderConfig, model: any, run: (streams: any, model:
 	return run(streams, requestModel);
 }
 
+function restoreModels(config: ProviderConfig, models: unknown): any[] {
+	if (!Array.isArray(models)) return [];
+	return models
+		.filter((model: any) => model?.provider === config.id && typeof model.id === "string")
+		.map((model: any) =>
+			config.forceOpenAIResponses && (!model.type || model.type === "chat") && isOpenAIModel(model.id)
+				? { ...model, api: "openai-responses", baseUrl: `${config.root}${API_PATH["openai-responses"]}` }
+				: model,
+		);
+}
+
 // On /reload pi re-registers providers and emits session_start before the async snapshot restore
 // publishes, so extensions that validate models at session_start would see an empty provider.
 // Seed synchronously from the same snapshot; refreshModels still replaces it.
-function readSnapshot(providerId: string): any[] {
+function readSnapshot(config: ProviderConfig): any[] {
 	try {
 		const store = JSON.parse(readFileSync(join(getAgentDir(), "models-store.json"), "utf8"));
-		const models = store?.[providerId]?.models;
-		return Array.isArray(models)
-			? models.filter((model: any) => model?.provider === providerId && typeof model.id === "string")
-			: [];
+		return restoreModels(config, store?.[config.id]?.models);
 	} catch {
 		return [];
 	}
 }
 
 function createProvider(config: ProviderConfig): any {
-	let dynamicModels: any[] = readSnapshot(config.id);
+	let dynamicModels: any[] = readSnapshot(config);
 
 	return {
 		id: config.id,
@@ -364,9 +386,7 @@ function createProvider(config: ProviderConfig): any {
 		getAllModels: () => dynamicModels,
 		refreshModels: async (context: any) => {
 			const stored = context.stored;
-			const restored = Array.isArray(stored?.models)
-				? stored.models.filter((model: any) => model?.provider === config.id && typeof model.id === "string")
-				: [];
+			const restored = restoreModels(config, stored?.models);
 			if (restored.length > 0) {
 				const ok = await context.publish({ update: () => (dynamicModels = restored) });
 				if (!ok) return;

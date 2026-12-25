@@ -71,7 +71,7 @@ scripts/rexian answer --host stepmind --job-id UUID --block BLOCK_OR_LABEL '{"an
 scripts/rexian answer --host stepmind --job-id UUID - < /tmp/answer.json
 ```
 - Delivers a JSON answer object (or `-` from stdin) to an open `pi` ask_user_question bridge (`--tool-call-id` optional when unambiguous).
-- Omitting `--block` returns `state: "answered"` immediately after delivery. Passing `--block TARGET` delivers and continues monitoring (auto-detaching if callback is active, or waiting with `--wait`), keeping the window open.
+- Omitting `--block` returns `state: "answered"` immediately after delivery without closing the window. Passing `--block TARGET` delivers and continues monitoring (auto-detaching if callback is active, or waiting with `--wait`); done and failed windows then close and empty sessions are cleaned up unless `--keep-open` is set. Blocked and authentication windows always stay open, including when the worker asks another question after an answer.
 
 ## Worker boundaries
 `REXIAN_CHILD=1` workers execute directly within scope, never invoke Rexian recursively (including `standalone`/`ls`/`adopt`), and return verifiable `file:line` evidence, commit SHA, diffs, and verification output.

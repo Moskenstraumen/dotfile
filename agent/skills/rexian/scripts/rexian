@@ -1959,13 +1959,12 @@ def handle_answer(args) -> int:
               "session_id": args.job_id, "rex_session_id": rex_sid,
               "window_id": target["window_id"] if target else "",
               "block_id": target["block_id"] if target else "", "job_id": args.job_id,
-              "answer_result": verdict}
+              "answer_result": verdict, "kept_open": True, "window_open": True}
     if not verdict.get("ok") or not target:
         return finish_worker(args, {**result, "ok": bool(verdict.get("ok")),
                                    "state": "answered" if verdict.get("ok") else "answer_rejected",
                                    "kept_open": True,
                                    "message": verdict.get("reason") or "answer delivered"})
-    args.keep_open = True
     args.harness = "pi"
     args.result_file = True
     context = {"baseline": {}, "started_at": time.time(), "prompt_sig": "",
@@ -2047,6 +2046,7 @@ def watch_worker(args, result: dict, context: dict) -> int:
                                        "message": str(exc)})
         context["turn_seen"] = snap.get("turn_seen", context.get("turn_seen", False))
         result["window_id"] = snap.get("window_id") or result["window_id"]
+        result["window_open"] = not bool(snap.get("closed"))
         try:
             info = decode_envelope(snap["probe_raw"], request["envelope_token"]) if snap.get("probe_raw") else {}
         except (ValueError, RuntimeError) as exc:
@@ -2065,10 +2065,6 @@ def watch_worker(args, result: dict, context: dict) -> int:
         if snap.get("state") == "window_closed":
             return finish_worker(args, {**result, "ok": False, "state": "window_closed", "kept_open": False,
                                        "window_open": False, "message": snap.get("message")})
-        if snap.get("exited"):
-            return finish_worker(args, {**result, "ok": False, "state": "exited",
-                                       "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
-                                       "screen": snap.get("screen"), "message": "program exited before settlement"})
         is_blocked = snap.get("osc_state") == "blocked" or bool(info.get("blocked"))
         if is_blocked and answered_tool_call_id and snap.get("osc_kind") in (None, "", "question"):
             if (not info.get("blocked")
@@ -2085,6 +2081,10 @@ def watch_worker(args, result: dict, context: dict) -> int:
                                        "pending_questions": info.get("pending_questions") or [],
                                        "screen": snap.get("screen"),
                                        "message": "use rexian answer PAYLOAD --job-id UUID --block TARGET for Pi questions"})
+        if snap.get("exited"):
+            return finish_worker(args, {**result, "ok": False, "state": "exited",
+                                       "kept_open": args.keep_open, "exit_code": snap.get("exit_code"),
+                                       "screen": snap.get("screen"), "message": "program exited before settlement"})
         if snap.get("osc_state") in ("error", "failed") or info.get("error"):
             return finish_worker(args, {**result, "ok": False, "state": "error", "kept_open": args.keep_open,
                                        "screen": snap.get("screen"), "message": info.get("error") or snap.get("osc_msg")})
@@ -2162,6 +2162,8 @@ def parse_args(argv=None):
             sub.add_argument("answer", metavar="PAYLOAD")
             sub.add_argument("--job-id", required=True)
             sub.add_argument("--block", metavar="TARGET")
+            sub.add_argument("--keep-open", action="store_true",
+                             help="keep the worker window open after monitoring with --block")
             sub.add_argument("--tool-call-id")
     args = parser.parse_args(argv)
     if args.host is not None and not args.host.strip():

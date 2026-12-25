@@ -363,8 +363,12 @@ local function check()
     settled = turn_seen and (state == "done" or state == "idle")
   end
   local blocked = state == "blocked" or bridge_blocked
-  if os.time() < (args.suppress_blocked_until or 0) and not bridge_blocked
-    and (item.osc_kind == nil or item.osc_kind == "question") then blocked = false end
+  if blocked and not needs_auth and os.time() < (args.suppress_blocked_until or 0) and not bridge_blocked
+    and (item.osc_kind == nil or item.osc_kind == "question") then
+    -- Wait for the answered prompt's stale status to clear. Suppressing only
+    -- blocked could close the window on a concurrent settlement or process exit.
+    return
+  end
   if settled or item.exited or needs_auth or blocked or state == "error" or state == "failed" then
     local keep = args.keep_open == true or needs_auth or blocked
     local snap = {host = host, rex_session_id = sid, window_id = wid, block_id = bid,

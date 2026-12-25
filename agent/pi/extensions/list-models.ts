@@ -20,11 +20,11 @@
 // Unknown ids get conservative defaults (reasoning false, text-only, 128k/16k, zero cost).
 //
 // Snapshots persist per provider in ~/.pi/agent/models-store.json (pi's ModelsStore).
-// Startup filters and rebuilds snapshots with current routing and catalog metadata, without
-// network. Only current-version snapshots defer refresh within REFRESH_INTERVAL_MS.
-// When pi allows network (interactive start, /model), stale or forced snapshots refresh.
-// Without a usable snapshot, one bootstrap fetch (BOOTSTRAP_TIMEOUT_MS) also runs in
-// cache-only phases; --offline/PI_OFFLINE skips it. Discovery failures leave existing models usable.
+// Startup filters and rebuilds snapshots with current routing and catalog metadata without
+// network. When pi allows network (interactive start, /model), snapshots refresh at most
+// every REFRESH_INTERVAL_MS unless forced. Without a usable snapshot, one bootstrap fetch
+// (BOOTSTRAP_TIMEOUT_MS) also runs in cache-only phases; --offline/PI_OFFLINE skips it.
+// Discovery failures leave existing models usable.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -47,7 +47,7 @@ type ProviderConfig = {
 	name: string;
 	root: string;
 	emptyApiRule: "skip" | "chat";
-	preferOpenAIResponses?: boolean;
+	openaiChatUsesResponses?: boolean;
 	sessionAffinity: boolean;
 	headers?: Record<string, string>;
 };
@@ -58,7 +58,7 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "ModelProxy",
 		root: "https://mp.z01.normandyfunc.com",
 		emptyApiRule: "skip",
-		// ModelProxy rejects /v1/responses for chat-only legacy OpenAI deployments.
+		// Uses openai-responses when support_apis lists responses; chat-only legacy OpenAI deployments reject /v1/responses.
 		sessionAffinity: true,
 	},
 	{
@@ -66,8 +66,8 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "StepX AI GW",
 		root: "https://i-ai-gw.stepx.com",
 		emptyApiRule: "chat",
-		// gw accepts /v1/responses for OpenAI models even when /v1/models advertises only chat.
-		preferOpenAIResponses: true,
+		// gw omits responses from support_apis for most OpenAI models even though /v1/responses accepts them.
+		openaiChatUsesResponses: true,
 		sessionAffinity: true,
 	},
 	{
@@ -83,7 +83,6 @@ const PROVIDERS: ProviderConfig[] = [
 const NETWORK_TIMEOUT_MS = 8_000;
 const BOOTSTRAP_TIMEOUT_MS = 2_500;
 const REFRESH_INTERVAL_MS = 30 * 60 * 1000;
-const SNAPSHOT_VERSION = 2;
 
 type ApiId = "anthropic-messages" | "openai-responses" | "openai-completions" | "google-generative-ai";
 
@@ -219,7 +218,7 @@ function isOpenAIModel(id: string): boolean {
 }
 
 function chooseChatApi(config: ProviderConfig, id: string): ApiId {
-	return config.preferOpenAIResponses && isOpenAIModel(id) ? "openai-responses" : "openai-completions";
+	return config.openaiChatUsesResponses && isOpenAIModel(id) ? "openai-responses" : "openai-completions";
 }
 
 function chooseApi(config: ProviderConfig, id: string, apis: Set<string>): ApiId | undefined {
@@ -410,7 +409,6 @@ function createProvider(config: ProviderConfig): any {
 				timeoutMs = BOOTSTRAP_TIMEOUT_MS;
 			} else if (
 				!context.force &&
-				stored?.version === SNAPSHOT_VERSION &&
 				restored.length > 0 &&
 				typeof stored?.checkedAt === "number" &&
 				Date.now() - stored.checkedAt < REFRESH_INTERVAL_MS
@@ -431,7 +429,7 @@ function createProvider(config: ProviderConfig): any {
 			}
 			if (context.signal.aborted) return;
 			await context.publish({
-				persist: { version: SNAPSHOT_VERSION, models, checkedAt: Date.now() },
+				persist: { models, checkedAt: Date.now() },
 				update: () => (dynamicModels = models),
 			});
 		},

@@ -1,40 +1,30 @@
-// Live model discovery for the gateways in PROVIDERS, each registered as a native pi Provider.
-// Lists come from GET <root>/v1/models, authenticated with that provider's auth.json API key.
-// No models.json entry is required. If present, pi composes models.json ABOVE the native
-// provider: hand-tuned models replace discovered entries with the same id.
-// Add a gateway by setting its id, name, root, emptyApiRule, forceOpenAIResponses,
-// sessionAffinity, and optional headers below.
-// Provider headers apply to discovery and every streamed request (including restored snapshots).
+// Live model discovery for PROVIDERS, each registered as a native pi Provider.
+// GET <root>/v1/models uses the provider's auth.json API key; no models.json is required.
+// pi composes models.json above the native provider, replacing matching discovered ids.
+// Provider headers apply to discovery and streaming, including restored snapshots.
 //
-// Per discovered id (support_apis from the gateway):
-//   claude* with claude_native  -> anthropic-messages   baseUrl <root>              (/v1/messages)
-//   OpenAI on forceOpenAIResponses gateways -> openai-responses (verified gateway support)
-//   Other gateways retain chat-only legacy OpenAI deployments on openai-completions.
-//   responses                   -> openai-responses     baseUrl <root>/v1           (/v1/responses)
-//   chat                        -> openai-completions   baseUrl <root>/v1           (/v1/chat/completions)
-//   generate_content only       -> google-generative-ai baseUrl <root>/gemini/v1beta
-//   image/tts/embedding-ish ids -> skipped
-// Empty support_apis: Claude uses anthropic-messages; otherwise the provider's emptyApiRule
-// either skips (modelproxy) or uses responses for /^gpt-/ and chat for the rest (gw).
-// Registered ids are exactly those advertised by the gateway, including Unicode hyphens.
-// The OpenAI/Gemini endpoints 404 without those path prefixes (verified against modelproxy).
-// pi's models.json layer rewrites every base model's baseUrl to the provider root, so the
-// stream wrapper re-applies the per-api prefix when a model's baseUrl is a bare origin.
+// Routing follows support_apis after excluding image, audio and other non-chat ids:
+//   Claude with claude_native or empty support_apis -> anthropic-messages (<root>/v1/messages)
+//   responses -> openai-responses (<root>/v1/responses)
+//   chat -> openai-completions, or openai-responses for OpenAI models on gw
+//   claude_native -> anthropic-messages; generate_content -> google-generative-ai
+// Empty support_apis otherwise follows emptyApiRule: skip, or the same chat routing.
+// OpenAI family detection includes gpt (except gpt-oss), o-series and codex models.
+// Registered ids stay exactly as advertised, including vendor prefixes and Unicode hyphens.
+// OpenAI APIs use <root>/v1; Gemini uses <root>/gemini/v1beta. The stream wrapper
+// re-applies these prefixes when pi's models.json layer resets baseUrl to a bare origin.
 //
-// Metadata (reasoning, thinkingLevelMap, input, contextWindow, maxTokens, cost) comes from
-// pi-ai's bundled catalog, matched by id with `:route` suffix, vendor prefix and known
-// deployment suffixes stripped, Unicode hyphens normalized for lookup only, and dotted/hyphenated
-// trailing version fallbacks. compat flags are never copied (unverified for the gateway).
-// Session affinity is opt-in per provider.
+// Metadata comes from pi-ai's bundled catalog. Matching preserves exact vendor-prefixed
+// keys before trying normalized ids, deployment suffixes, version aliases and coding fallbacks.
+// compat flags are not copied from the catalog; session affinity is opt-in per provider.
 // Unknown ids get conservative defaults (reasoning false, text-only, 128k/16k, zero cost).
 //
-// Snapshot: discovered models persist per provider id in ~/.pi/agent/models-store.json
-// (pi's ModelsStore); filtering on restore is retained defensively, including old snapshots.
-// Startup restores the snapshot without network. Network refreshes happen when pi allows them
-// (interactive start, /model), at most every REFRESH_INTERVAL_MS unless forced. When no snapshot
-// exists yet, one bootstrap fetch (BOOTSTRAP_TIMEOUT_MS) runs even in cache-only phases so
-// `pi --list-models` works on first use; skipped with --offline/PI_OFFLINE.
-// Any discovery failure leaves models.json models working (fail open).
+// Snapshots persist per provider in ~/.pi/agent/models-store.json (pi's ModelsStore).
+// Startup filters and rebuilds snapshots with current routing and catalog metadata, without
+// network. Only current-version snapshots defer refresh within REFRESH_INTERVAL_MS.
+// When pi allows network (interactive start, /model), stale or forced snapshots refresh.
+// Without a usable snapshot, one bootstrap fetch (BOOTSTRAP_TIMEOUT_MS) also runs in
+// cache-only phases; --offline/PI_OFFLINE skips it. Discovery failures leave existing models usable.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -56,8 +46,8 @@ type ProviderConfig = {
 	id: string;
 	name: string;
 	root: string;
-	emptyApiRule: "skip" | "gpt-responses-otherwise-chat";
-	forceOpenAIResponses: boolean;
+	emptyApiRule: "skip" | "chat";
+	preferOpenAIResponses?: boolean;
 	sessionAffinity: boolean;
 	headers?: Record<string, string>;
 };
@@ -68,17 +58,16 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "ModelProxy",
 		root: "https://mp.z01.normandyfunc.com",
 		emptyApiRule: "skip",
-		// ModelProxy rejects Responses for chat-only legacy OpenAI deployments.
-		forceOpenAIResponses: false,
+		// ModelProxy rejects /v1/responses for chat-only legacy OpenAI deployments.
 		sessionAffinity: true,
 	},
 	{
 		id: "gw",
 		name: "StepX AI GW",
 		root: "https://i-ai-gw.stepx.com",
-		emptyApiRule: "gpt-responses-otherwise-chat",
-		// This gateway accepts Responses even when discovery advertises only chat.
-		forceOpenAIResponses: true,
+		emptyApiRule: "chat",
+		// gw accepts /v1/responses for OpenAI models even when /v1/models advertises only chat.
+		preferOpenAIResponses: true,
 		sessionAffinity: true,
 	},
 	{
@@ -86,7 +75,6 @@ const PROVIDERS: ProviderConfig[] = [
 		name: "StepCode",
 		root: "https://mp.z01.normandyfunc.com",
 		emptyApiRule: "skip",
-		forceOpenAIResponses: false,
 		// Same gateway/session routing as modelproxy; Responses keeps its existing affinity.
 		sessionAffinity: true,
 		headers: { "User-Agent": "stepcode/v1.2.90" },
@@ -95,6 +83,7 @@ const PROVIDERS: ProviderConfig[] = [
 const NETWORK_TIMEOUT_MS = 8_000;
 const BOOTSTRAP_TIMEOUT_MS = 2_500;
 const REFRESH_INTERVAL_MS = 30 * 60 * 1000;
+const SNAPSHOT_VERSION = 2;
 
 type ApiId = "anthropic-messages" | "openai-responses" | "openai-completions" | "google-generative-ai";
 
@@ -121,6 +110,8 @@ const PREFERRED_CATALOGS: Record<ApiId, string[]> = {
 };
 
 const SKIP_ID = /(^|[-_/.])(gpt-image|dall-e|tts|whisper|transcribe|embedding|embed|moderation|realtime|audio|rerank)|image/i;
+const OPENAI_MODEL = /^(?:gpt-(?!oss(?:-|$))|o\d+(?:[.-]|$)|codex(?:-|$))/;
+const CLAUDE_MODEL = /^claude/;
 
 // Trailing `-segment`s that name a deployment or region rather than a model variant.
 const DEPLOYMENT_SEGMENT =
@@ -214,23 +205,32 @@ function findIn(index: Map<string, CatalogEntry[]>, id: string, api: ApiId): Cat
 	return undefined;
 }
 
+function normalizeModelId(id: string): string {
+	const normalized = id.replace(/[\u2010-\u2015\u2212]/g, "-").split(":")[0].toLowerCase();
+	return normalized.slice(normalized.lastIndexOf("/") + 1).replace(/^stepcode-/, "");
+}
+
+function isClaudeModel(id: string): boolean {
+	return CLAUDE_MODEL.test(normalizeModelId(id));
+}
+
 function isOpenAIModel(id: string): boolean {
-	return candidateKeys(id).some((key) => /^(?:gpt-(?!oss(?:-|$))|o\d+(?:-|$)|codex(?:-|$))/.test(key));
+	return OPENAI_MODEL.test(normalizeModelId(id));
+}
+
+function chooseChatApi(config: ProviderConfig, id: string): ApiId {
+	return config.preferOpenAIResponses && isOpenAIModel(id) ? "openai-responses" : "openai-completions";
 }
 
 function chooseApi(config: ProviderConfig, id: string, apis: Set<string>): ApiId | undefined {
 	if (SKIP_ID.test(id)) return undefined;
 	if (apis.has("image_gen") || apis.has("image_edit")) return undefined;
-	if (config.forceOpenAIResponses && isOpenAIModel(id)) return "openai-responses";
-	const isClaude = /^claude/i.test(id);
-	if (isClaude && (apis.has("claude_native") || apis.size === 0)) return "anthropic-messages";
+	if (isClaudeModel(id) && (apis.has("claude_native") || apis.size === 0)) return "anthropic-messages";
 	if (apis.has("responses")) return "openai-responses";
-	if (apis.has("chat")) return "openai-completions";
+	if (apis.has("chat")) return chooseChatApi(config, id);
 	if (apis.has("claude_native")) return "anthropic-messages";
 	if (apis.has("generate_content")) return "google-generative-ai";
-	if (apis.size === 0 && config.emptyApiRule === "gpt-responses-otherwise-chat") {
-		return /^gpt-/i.test(id) ? "openai-responses" : "openai-completions";
-	}
+	if (apis.size === 0 && config.emptyApiRule === "chat") return chooseChatApi(config, id);
 	return undefined;
 }
 
@@ -350,15 +350,25 @@ function dispatch(config: ProviderConfig, model: any, run: (streams: any, model:
 	return run(streams, requestModel);
 }
 
+function isApiId(value: unknown): value is ApiId {
+	return typeof value === "string" && Object.hasOwn(API_PATH, value);
+}
+
 function restoreModels(config: ProviderConfig, models: unknown): any[] {
 	if (!Array.isArray(models)) return [];
 	return models
-		.filter((model: any) => model?.provider === config.id && typeof model.id === "string")
-		.map((model: any) =>
-			config.forceOpenAIResponses && (!model.type || model.type === "chat") && isOpenAIModel(model.id)
-				? { ...model, api: "openai-responses", baseUrl: `${config.root}${API_PATH["openai-responses"]}` }
-				: model,
-		);
+		.filter(
+			(model: any) =>
+				model?.provider === config.id &&
+				typeof model.id === "string" &&
+				isApiId(model.api) &&
+				(!model.type || model.type === "chat") &&
+				!SKIP_ID.test(model.id),
+		)
+		.map((model: any) => {
+			const api = model.api === "openai-completions" ? chooseChatApi(config, model.id) : model.api;
+			return buildModel(config, model.id, api);
+		});
 }
 
 // On /reload pi re-registers providers and emits session_start before the async snapshot restore
@@ -400,6 +410,7 @@ function createProvider(config: ProviderConfig): any {
 				timeoutMs = BOOTSTRAP_TIMEOUT_MS;
 			} else if (
 				!context.force &&
+				stored?.version === SNAPSHOT_VERSION &&
 				restored.length > 0 &&
 				typeof stored?.checkedAt === "number" &&
 				Date.now() - stored.checkedAt < REFRESH_INTERVAL_MS
@@ -420,7 +431,7 @@ function createProvider(config: ProviderConfig): any {
 			}
 			if (context.signal.aborted) return;
 			await context.publish({
-				persist: { models, checkedAt: Date.now() },
+				persist: { version: SNAPSHOT_VERSION, models, checkedAt: Date.now() },
 				update: () => (dynamicModels = models),
 			});
 		},

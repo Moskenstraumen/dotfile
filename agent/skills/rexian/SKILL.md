@@ -52,7 +52,7 @@ scripts/rexian unadopt --host stepmind BLOCK_OR_LABEL
 - Human `done`/`idle`, no auth, unknown duration or duration < `--notify-min-sec`: silent, no probe. `180`s default (`REXIAN_NOTIFY_MIN_SEC`).
 - `window_closed` without prompt/adopted in-flight turn: silent, no probe.
 - Others (`prompt`, `adopted_in_flight`, `blocked`, `failed`/`error`, `exited`, `auth_needed`, adopted/prompt `window_closed`, long human): check presence.
-- Present: Rex App connected/attached to that session AND Mac on-console, unlocked, `HIDIdleTime < --idle-threshold-sec` (default `60`s; `REXIAN_IDLE_THRESHOLD_SEC`). No focus/front-app requirement.
+- Present: Rex App connected/attached to that session AND Mac on-console, unlocked. No idle, focus, or front-app requirement.
 - `--presence-host`: default `mac` (`REXIAN_PRESENCE_HOST`); empty skips Mac, App attachment alone means present.
 - Present: silent registry refresh, no `on_settle`; absent/offline/probe error: fail-open callback, diagnostics. Both clear turn/pending prompt; exit/window close removes adoption/stops watcher. One-shot `run` unaffected.
 

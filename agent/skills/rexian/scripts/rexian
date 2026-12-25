@@ -1640,31 +1640,23 @@ MAC_PRESENCE_COMMAND = r'''
 set -eu
 printf '\nREXIAN_CONSOLE\n'
 /usr/sbin/ioreg -n Root -d1 -w0 | /usr/bin/grep '"IOConsoleUsers"'
-printf '\nREXIAN_IDLE\n'
-/usr/sbin/ioreg -c IOHIDSystem -w0 | /usr/bin/grep '"HIDIdleTime"'
 printf '\nREXIAN_END\n'
 '''
 
 
-def parse_mac_presence(output: str, idle_threshold_sec: float) -> dict:
-    console = output.split("REXIAN_CONSOLE", 1)[1].split("REXIAN_IDLE", 1)[0]
-    idle = output.split("REXIAN_IDLE", 1)[1].split("REXIAN_END", 1)[0]
+def parse_mac_presence(output: str) -> dict:
+    console, _ = output.split("REXIAN_CONSOLE", 1)[1].split("REXIAN_END", 1)
     if "IOConsoleUsers" not in console:
         raise ValueError("missing IOConsoleUsers")
     on_console = re.findall(r'"kCGSSessionOnConsoleKey"\s*=\s*(Yes|No)', console)
     if not on_console:
         raise ValueError("missing console session flag")
-    idle_time = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', idle)
-    if not idle_time:
-        raise ValueError("missing HIDIdleTime")
     unlocked = not bool(re.search(r'"(?:k)?CGSSessionScreenIsLocked"\s*=\s*Yes', console))
-    idle_sec = int(idle_time[1]) / 1_000_000_000
-    present = "Yes" in on_console and unlocked and idle_sec < idle_threshold_sec
-    return {"present": present, "on_console": "Yes" in on_console, "unlocked": unlocked,
-            "idle_sec": idle_sec}
+    present = "Yes" in on_console and unlocked
+    return {"present": present, "on_console": "Yes" in on_console, "unlocked": unlocked}
 
 
-def mac_presence(host: str, idle_threshold_sec: float) -> dict:
+def mac_presence(host: str) -> dict:
     deadline = time.monotonic() + 4
     prefix = [resolve_rex_bin(), "--timeout", "3s"]
     if not is_local_host(host):
@@ -1691,7 +1683,7 @@ def mac_presence(host: str, idle_threshold_sec: float) -> dict:
             raise ValueError("macOS probe failed or truncated")
         if not isinstance(payload.get("output"), str):
             raise ValueError("macOS probe output is not text")
-        return parse_mac_presence(payload["output"], idle_threshold_sec)
+        return parse_mac_presence(payload["output"])
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as exc:
         return {"present": False, "reason": "mac_probe_failed", "error": str(exc)}
 
@@ -1715,7 +1707,7 @@ def notification_decision(entry: dict, state: str, origin: str, duration: Option
     if not entry["presence_host"]:
         return False, {"present": True, "app_attached": True, "reason": "rex_app_online_mac_check_disabled"}
     try:
-        presence = mac_presence(entry["presence_host"], entry["idle_threshold_sec"])
+        presence = mac_presence(entry["presence_host"])
         if not isinstance(presence, dict) or not isinstance(presence.get("present"), bool):
             raise ValueError("invalid macOS presence snapshot")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -1767,8 +1759,7 @@ def handle_persistent_adopt(args, target: dict) -> int:
             entry.update(turn_origin="adopted_in_flight",
                          turn_started_at=entry.get("turn_started_at") or time.time())
         entry.update(on_settle=args.on_settle, callback_context=args.callback_context,
-                     notify_min_sec=args.notify_min_sec, presence_host=args.presence_host,
-                     idle_threshold_sec=args.idle_threshold_sec)
+                     notify_min_sec=args.notify_min_sec, presence_host=args.presence_host)
         if args.prompt is not None:
             if entry.get("pending_prompt"):
                 raise ValueError("adopt pre-send rejected: a prompt is already pending")
@@ -2149,7 +2140,6 @@ def parse_args(argv=None):
             sub.add_argument("--session-id")
             sub.add_argument("--notify-min-sec", type=float, default=os.environ.get("REXIAN_NOTIFY_MIN_SEC", "180"))
             sub.add_argument("--presence-host", default=os.environ.get("REXIAN_PRESENCE_HOST", "mac"))
-            sub.add_argument("--idle-threshold-sec", type=float, default=os.environ.get("REXIAN_IDLE_THRESHOLD_SEC", "60"))
         elif mode in ("exec", "read"):
             sub.add_argument("--raw", action="store_true")
             sub.add_argument("--max-bytes", type=int, default=262144)
@@ -2170,10 +2160,8 @@ def parse_args(argv=None):
         parser.error("--host must be non-empty")
     if args.subcommand == "unadopt" and (args.all == bool(args.target)):
         parser.error("unadopt requires either TARGET or --all")
-    if args.subcommand == "adopt":
-        for field in ("notify_min_sec", "idle_threshold_sec"):
-            if not math.isfinite(getattr(args, field)) or getattr(args, field) < 0:
-                parser.error("notification and idle thresholds must be finite and nonnegative")
+    if args.subcommand == "adopt" and (not math.isfinite(args.notify_min_sec) or args.notify_min_sec < 0):
+        parser.error("notification threshold must be finite and nonnegative")
     if args.subcommand in ("run", "standalone") and not args.name and not args.session_id:
         parser.error("--name is required unless --session-id is set")
     if getattr(args, "prompt", None) is not None and not args.prompt.strip():
